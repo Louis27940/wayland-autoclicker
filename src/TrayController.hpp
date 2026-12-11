@@ -1,15 +1,18 @@
 #pragma once
 
+#include <QAction>
+#include <QMenu>
 #include <QObject>
 #include <QSystemTrayIcon>
-#include <QMenu>
-#include <QAction>
+#include <memory>
 
 class TrayController : public QObject {
     Q_OBJECT
+    Q_DISABLE_COPY_MOVE(TrayController)
 
 public:
     explicit TrayController(QObject* parent = nullptr);
+    ~TrayController() override;
 
     void setRunning(bool running);
     void show();
@@ -24,7 +27,7 @@ private:
     void updateIcon();
 
     QSystemTrayIcon* m_trayIcon{nullptr};
-    QMenu* m_menu{nullptr};
+    std::unique_ptr<QMenu> m_menu;
     QAction* m_toggleAction{nullptr};
     QAction* m_stopAction{nullptr};
     QAction* m_quitAction{nullptr};

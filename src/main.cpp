@@ -1,66 +1,119 @@
 #include <QApplication>
 #include <QSocketNotifier>
-#include <csignal>
+#include <array>
+#include <atomic>
 #include <cerrno>
-#include <unistd.h>
+#include <csignal>
+#include <memory>
 #include <sys/socket.h>
+#include <unistd.h>
 #include "ClickController.hpp"
+#include "MainWindow.hpp"
 #include "PortalManager.hpp"
 #include "Settings.hpp"
 #include "TrayController.hpp"
-#include "MainWindow.hpp"
 
 namespace {
-int g_signalSocketPair[2] = {-1, -1};
+constexpr std::array<int, 3> kHandledSignals{SIGINT, SIGTERM, SIGHUP};
 
-void posixSignalHandler(int sig) {
+static_assert(
+    std::atomic<int>::is_always_lock_free,
+    "std::atomic<int> must be lock-free for async-signal-safe handler access"
+);
+
+// Encapsulated accessor to avoid a mutable namespace-scope global variable while
+// keeping lock-free async-signal-safe access from posixSignalHandler.
+[[nodiscard]] std::atomic<int>& signalWriteFd() noexcept {
+    static std::atomic<int> writeFd{-1};
+    return writeFd;
+}
+
+void posixSignalHandler(int sig) noexcept {
     const int savedErrno = errno;
-    char sigByte = static_cast<char>(sig);
-    // Write 1 byte to the non-blocking socket pair (async-signal-safe)
-    [[maybe_unused]] const auto bytesWritten = ::write(g_signalSocketPair[0], &sigByte, sizeof(sigByte));
+    const int fd = signalWriteFd().load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        const auto sigByte = static_cast<char>(sig);
+        [[maybe_unused]] const auto bytesWritten = ::write(fd, &sigByte, sizeof(sigByte));
+    }
     errno = savedErrno;
 }
 
-void setupSignalHandlers() {
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, g_signalSocketPair) != 0) {
-        return;
+class SignalChannel {
+public:
+    SignalChannel() {
+        std::array<int, 2> fds{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds.data()) != 0) {
+            return;
+        }
+
+        const auto [writeFd, readFd] = fds;
+        signalWriteFd().store(writeFd, std::memory_order_release);
+        m_readFd = readFd;
+
+        struct sigaction sa{};
+        sa.sa_handler = posixSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+
+        for (const int sig : kHandledSignals) {
+            ::sigaction(sig, &sa, nullptr);
+        }
     }
 
-    struct sigaction sa{};
-    sa.sa_handler = posixSignalHandler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
-
-    ::sigaction(SIGINT, &sa, nullptr);
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGHUP, &sa, nullptr);
-}
-
-void cleanupSignalHandlers() {
-    if (g_signalSocketPair[0] != -1) {
-        ::close(g_signalSocketPair[0]);
-        g_signalSocketPair[0] = -1;
+    ~SignalChannel() {
+        close();
     }
-    if (g_signalSocketPair[1] != -1) {
-        ::close(g_signalSocketPair[1]);
-        g_signalSocketPair[1] = -1;
-    }
-}
-} // namespace
 
-int main(int argc, char* argv[]) {
+    SignalChannel(const SignalChannel&) = delete;
+    SignalChannel& operator=(const SignalChannel&) = delete;
+    SignalChannel(SignalChannel&&) = delete;
+    SignalChannel& operator=(SignalChannel&&) = delete;
+
+    [[nodiscard]] int readFd() const noexcept {
+        return m_readFd;
+    }
+
+    void close() noexcept {
+        // Restore default signal dispositions before closing the write FD so the
+        // signal handler can never race with fd reuse during shutdown.
+        struct sigaction defaultAction{};
+        defaultAction.sa_handler = SIG_DFL;
+        sigemptyset(&defaultAction.sa_mask);
+        for (const int sig : kHandledSignals) {
+            ::sigaction(sig, &defaultAction, nullptr);
+        }
+
+        const int writeFd = signalWriteFd().exchange(-1, std::memory_order_acq_rel);
+        if (writeFd >= 0) {
+            ::close(writeFd);
+        }
+        if (m_readFd >= 0) {
+            ::close(m_readFd);
+            m_readFd = -1;
+        }
+    }
+
+private:
+    int m_readFd{-1};
+};
+
+void configureApplicationIdentity() {
     // Application Identity for Wayland portals and KDE Plasma (DNS reverse format)
     QGuiApplication::setDesktopFileName(QStringLiteral("fr.perso.Autoclicker"));
     QCoreApplication::setApplicationName(QStringLiteral("WaylandAutoclicker"));
     QCoreApplication::setOrganizationName(QStringLiteral("Perso"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("perso.fr"));
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    configureApplicationIdentity();
 
     QApplication app(argc, argv);
-    app.setQuitOnLastWindowClosed(false);
+    QApplication::setQuitOnLastWindowClosed(false);
 
-    setupSignalHandlers();
+    SignalChannel signalChannel;
 
-    // Components initialization
     Settings settings;
     PortalManager portalManager;
     ClickController clickController(&portalManager);
@@ -70,37 +123,30 @@ int main(int argc, char* argv[]) {
     mainWindow.show();
     trayController.show();
 
-    // Setup Qt SocketNotifier to receive signal bytes safely in the main Qt event loop
-    QSocketNotifier signalNotifier(g_signalSocketPair[1], QSocketNotifier::Read);
-    QObject::connect(&signalNotifier, &QSocketNotifier::activated, [&]() {
-        signalNotifier.setEnabled(false);
-        char sigByte = 0;
-        [[maybe_unused]] const auto bytesRead = ::read(g_signalSocketPair[1], &sigByte, sizeof(sigByte));
+    std::unique_ptr<QSocketNotifier> signalNotifier;
+    if (const int readFd = signalChannel.readFd(); readFd >= 0) {
+        signalNotifier = std::make_unique<QSocketNotifier>(readFd, QSocketNotifier::Read);
+        QObject::connect(signalNotifier.get(), &QSocketNotifier::activated, [&] {
+            signalNotifier->setEnabled(false);
+            char sigByte = 0;
+            [[maybe_unused]] const auto bytesRead = ::read(readFd, &sigByte, sizeof(sigByte));
 
-        // Defined shutdown sequence (§8, rule 5)
-        // 1. Request stop of the worker and join it
-        clickController.stop(ClickController::StopReason::SignalTerminated);
+            clickController.stop(ClickController::StopReason::SignalTerminated);
+            portalManager.closeSessions();
+            settings.sync();
+            QApplication::quit();
+        });
+    }
 
-        // 2. Allow pending D-Bus messages to flush
-        QDBusConnection::sessionBus().interface();
-
-        // 3. Explicitly close portal sessions
-        portalManager.closeSessions();
-
-        // 4. Save settings
-        settings.sync();
-
-        // 5. Quit application cleanly
-        app.quit();
-    });
-
-    // Handle normal application quit
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, [&]() {
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, [&] {
+        if (signalNotifier != nullptr) {
+            signalNotifier->setEnabled(false);
+        }
         clickController.stop(ClickController::StopReason::Manual);
         portalManager.closeSessions();
         settings.sync();
-        cleanupSignalHandlers();
+        signalChannel.close();
     });
 
-    return app.exec();
+    return QApplication::exec();
 }
