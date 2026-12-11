@@ -4,8 +4,10 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QDBusPendingCallWatcher>
 #include <QVariantMap>
 #include <QString>
+#include <QTimer>
 #include <QDBusArgument>
 #include <QDBusMetaType>
 #include <atomic>
@@ -48,6 +50,7 @@ public:
 
     [[nodiscard]] PortalState state() const;
     [[nodiscard]] QString stateString() const;
+    [[nodiscard]] QString lastStatusMessage() const;
     [[nodiscard]] bool hasActiveSession() const;
     [[nodiscard]] bool areShortcutsActive() const;
     [[nodiscard]] QString toggleShortcutDescription() const;
@@ -58,11 +61,15 @@ public:
     [[nodiscard]] QString requestedToggleTrigger() const;
     [[nodiscard]] QString requestedStopTrigger() const;
 
+    void setRequestTimeoutsForTesting(int nonInteractiveMs, int interactiveMs);
+    void setPortalServiceForTesting(const QString& serviceName);
+
     static QString formatTriggerForXdg(const QString& trigger);
     static QString generateToken(const QString& prefix);
 
 public slots:
     void initRemoteDesktopSession(const QString& savedRestoreToken = QString{});
+    void retryRemoteDesktopSession();
     void initGlobalShortcuts(
         const QString& toggleTrigger = QStringLiteral("F6"),
         const QString& stopTrigger = QStringLiteral("F7")
@@ -94,9 +101,31 @@ private slots:
     );
     void handleRemoteDesktopSessionClosed();
     void handleShortcutsSessionClosed();
+    void onRdRequestTimeout();
+    void onScRequestTimeout();
 
 private:
     QString expectedRequestPath(const QString& token) const;
+    void setRdStateAndEmit(PortalState newState, const QString& message);
+    void startRemoteDesktopSessionInternal();
+
+    void subscribeRdRequest(const QString& tokenPrefix);
+    void cleanupPendingRdRequest(bool closeOnPortal);
+    void cleanupRdSession(bool closeOnPortal, bool synchronous = false);
+    void handleRdCallFinished(
+        QDBusPendingCallWatcher* watcher,
+        const QString& expectedPath,
+        quint64 generation
+    );
+
+    void subscribeScRequest(const QString& tokenPrefix);
+    void cleanupPendingScRequest(bool closeOnPortal);
+    void cleanupScSession(bool closeOnPortal, bool synchronous = false);
+    void handleScCallFinished(
+        QDBusPendingCallWatcher* watcher,
+        const QString& expectedPath,
+        quint64 generation
+    );
 
     void requestSelectDevices();
     void requestStartRemoteDesktop();
@@ -105,8 +134,11 @@ private:
     mutable std::mutex m_sessionMutex;
     QDBusObjectPath m_remoteDesktopSessionPath;
     QDBusObjectPath m_shortcutsSessionPath;
+    QDBusObjectPath m_connectedRdSessionSignalPath;
+    QDBusObjectPath m_connectedScSessionSignalPath;
 
     PortalState m_state{PortalState::Uninitialized};
+    QString m_lastStatusMessage{QStringLiteral("Not initialized")};
     QString m_lastRestoreToken;
     bool m_retryWithoutToken{false};
     bool m_shortcutsActive{false};
@@ -120,4 +152,12 @@ private:
     QString m_currentRdRequestPath;
     QString m_currentScRequestToken;
     QString m_currentScRequestPath;
+
+    QTimer* m_rdTimeoutTimer{nullptr};
+    QTimer* m_scTimeoutTimer{nullptr};
+    QString m_portalService{QStringLiteral("org.freedesktop.portal.Desktop")};
+    int m_nonInteractiveTimeoutMs{10000};
+    int m_interactiveTimeoutMs{60000};
+    quint64 m_rdGeneration{0};
+    quint64 m_scGeneration{0};
 };
