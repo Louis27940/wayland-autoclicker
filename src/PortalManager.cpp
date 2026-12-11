@@ -864,14 +864,14 @@ void PortalManager::requestBindShortcuts() {
     shortcutsList.append(PortalShortcut{
         QStringLiteral("toggle"),
         QVariantMap{
-            {QStringLiteral("description"), QStringLiteral("Démarrer / Arrêter l'autoclicker")},
+            {QStringLiteral("description"), QStringLiteral("Start / Stop autoclicker")},
             {QStringLiteral("preferred_trigger"), formatTriggerForXdg(reqToggle)}
         }
     });
     shortcutsList.append(PortalShortcut{
         QStringLiteral("stop"),
         QVariantMap{
-            {QStringLiteral("description"), QStringLiteral("Arrêt immédiat de l'autoclicker")},
+            {QStringLiteral("description"), QStringLiteral("Emergency stop autoclicker")},
             {QStringLiteral("preferred_trigger"), formatTriggerForXdg(reqStop)}
         }
     });

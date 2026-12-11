@@ -7,11 +7,11 @@ TrayController::TrayController(QObject* parent)
       m_trayIcon(new QSystemTrayIcon(this)),
       m_menu(new QMenu()) {
 
-    m_toggleAction = m_menu->addAction(QStringLiteral("Afficher / Masquer"), this, &TrayController::toggleWindowRequested);
-    m_stopAction = m_menu->addAction(QStringLiteral("Arrêter"), this, &TrayController::stopRequested);
+    m_toggleAction = m_menu->addAction(QStringLiteral("Show / Hide"), this, &TrayController::toggleWindowRequested);
+    m_stopAction = m_menu->addAction(QStringLiteral("Stop"), this, &TrayController::stopRequested);
     m_stopAction->setEnabled(false);
     m_menu->addSeparator();
-    m_quitAction = m_menu->addAction(QStringLiteral("Quitter"), this, &TrayController::quitRequested);
+    m_quitAction = m_menu->addAction(QStringLiteral("Quit"), this, &TrayController::quitRequested);
 
     m_trayIcon->setContextMenu(m_menu);
 
@@ -56,14 +56,14 @@ void TrayController::updateIcon() {
         painter.setPen(Qt::NoPen);
         painter.drawEllipse(9, 9, 6, 6);
 
-        m_trayIcon->setToolTip(QStringLiteral("Wayland Autoclicker (Actif)"));
+        m_trayIcon->setToolTip(QStringLiteral("Wayland Autoclicker (Active)"));
     } else {
         // Idle: slate grey circle
         painter.setBrush(QColor(127, 140, 141));
         painter.setPen(QPen(QColor(108, 122, 137), 1.5));
         painter.drawEllipse(3, 3, 18, 18);
 
-        m_trayIcon->setToolTip(QStringLiteral("Wayland Autoclicker (Inactif)"));
+        m_trayIcon->setToolTip(QStringLiteral("Wayland Autoclicker (Idle)"));
     }
 
     m_trayIcon->setIcon(QIcon(pixmap));
