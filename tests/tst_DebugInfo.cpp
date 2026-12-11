@@ -20,7 +20,10 @@ void tst_DebugInfo::testReadProcessMemory() {
 void tst_DebugInfo::testFormatKb() {
     QCOMPARE(DebugDialog::formatKb(0), QStringLiteral("N/A"));
     QCOMPARE(DebugDialog::formatKb(-5), QStringLiteral("N/A"));
+    QVERIFY(DebugDialog::formatKb(1).contains(QStringLiteral("1 kB")));
     QVERIFY(DebugDialog::formatKb(512).contains(QStringLiteral("512 kB")));
+    QVERIFY(!DebugDialog::formatKb(1023).contains(QStringLiteral("MB")));
+    QVERIFY(DebugDialog::formatKb(1024).contains(QStringLiteral("1.00 MB")));
     QVERIFY(DebugDialog::formatKb(2048).contains(QStringLiteral("2.00 MB")));
 }
 
