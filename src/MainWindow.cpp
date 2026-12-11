@@ -7,6 +7,7 @@
 #include <QMessageBox>
 #include <QApplication>
 #include <QKeyEvent>
+#include <QTimer>
 #include <QToolTip>
 #include <linux/input-event-codes.h>
 
@@ -63,9 +64,12 @@ MainWindow::MainWindow(
     connect(m_trayController, &TrayController::stopRequested, this, &MainWindow::onStopClicked);
     connect(m_trayController, &TrayController::quitRequested, qApp, &QApplication::quit);
 
-    // Initialize portals
-    m_portalManager->initRemoteDesktopSession(m_settings->restoreToken());
-    m_portalManager->initGlobalShortcuts(m_settings->toggleShortcut(), m_settings->stopShortcut());
+    // Initialize portals once the event loop is active and the window is shown
+    updatePortalStatusUi(m_portalManager->state(), m_portalManager->lastStatusMessage());
+    QTimer::singleShot(0, this, [this] {
+        m_portalManager->initRemoteDesktopSession(m_settings->restoreToken());
+        m_portalManager->initGlobalShortcuts(m_settings->toggleShortcut(), m_settings->stopShortcut());
+    });
 }
 
 MainWindow::~MainWindow() {
@@ -74,7 +78,7 @@ MainWindow::~MainWindow() {
 
 void MainWindow::setupUi() {
     setWindowTitle(QStringLiteral("Wayland Autoclicker (KDE Plasma 6)"));
-    setFixedSize(520, 500);
+    setFixedSize(520, 540);
 
     auto* centralWidget = new QWidget(this);
     auto* mainLayout = new QVBoxLayout(centralWidget);
@@ -217,16 +221,29 @@ void MainWindow::setupUi() {
 
     // 5. Status Footer
     auto* statusGroup = new QGroupBox(QStringLiteral("Status"), this);
-    auto* statusLayout = new QHBoxLayout(statusGroup);
-    statusLayout->setSpacing(8);
-    statusLayout->setContentsMargins(10, 8, 10, 8);
+    auto* statusGroupLayout = new QVBoxLayout(statusGroup);
+    statusGroupLayout->setSpacing(6);
+    statusGroupLayout->setContentsMargins(10, 8, 10, 8);
 
+    auto* runStatusLayout = new QHBoxLayout();
+    runStatusLayout->setSpacing(8);
     m_runStatusLabel = new QLabel(QStringLiteral("Run: Inactif"), this);
     m_debugInfoButton = new QPushButton(QStringLiteral("Show Debug Info"), this);
     m_debugInfoButton->setFixedWidth(130);
+    runStatusLayout->addWidget(m_runStatusLabel, 1);
+    runStatusLayout->addWidget(m_debugInfoButton, 0, Qt::AlignRight);
 
-    statusLayout->addWidget(m_runStatusLabel, 1);
-    statusLayout->addWidget(m_debugInfoButton, 0, Qt::AlignRight);
+    auto* portalStatusLayout = new QHBoxLayout();
+    portalStatusLayout->setSpacing(8);
+    m_portalStatusLabel = new QLabel(QStringLiteral("Wayland: Initializing..."), this);
+    m_portalStatusLabel->setWordWrap(true);
+    m_authorizeButton = new QPushButton(QStringLiteral("Authorize Wayland"), this);
+    m_authorizeButton->setFixedWidth(130);
+    portalStatusLayout->addWidget(m_portalStatusLabel, 1);
+    portalStatusLayout->addWidget(m_authorizeButton, 0, Qt::AlignRight);
+
+    statusGroupLayout->addLayout(runStatusLayout);
+    statusGroupLayout->addLayout(portalStatusLayout);
 
     mainLayout->addWidget(statusGroup);
     setCentralWidget(centralWidget);
@@ -248,6 +265,7 @@ void MainWindow::setupUi() {
     connect(m_stopButton, &QPushButton::clicked, this, &MainWindow::onStopClicked);
     connect(m_applyShortcutsButton, &QPushButton::clicked, this, &MainWindow::onApplyShortcutsClicked);
     connect(m_configureShortcutsButton, &QPushButton::clicked, m_portalManager, &PortalManager::configureShortcuts);
+    connect(m_authorizeButton, &QPushButton::clicked, this, &MainWindow::onAuthorizeWaylandClicked);
     connect(m_debugInfoButton, &QPushButton::clicked, this, &MainWindow::onShowDebugInfoClicked);
 
     connect(m_toggleShortcutEdit, &QKeySequenceEdit::keySequenceChanged, this, &MainWindow::onToggleShortcutChanged);
@@ -582,11 +600,39 @@ void MainWindow::onOptionChanged() {
 
 void MainWindow::onStartClicked() {
     if (!m_portalManager->hasActiveSession()) {
-        QMessageBox::warning(
-            this,
-            QStringLiteral("Session Wayland requise"),
-            QStringLiteral("La session RemoteDesktop Wayland n'est pas encore active. Veuillez autoriser l'accès au pointeur.")
-        );
+        const auto portalState = m_portalManager->state();
+        const QString statusMsg = m_portalManager->lastStatusMessage();
+
+        QMessageBox msgBox(this);
+        msgBox.setIcon(QMessageBox::Warning);
+        msgBox.setWindowTitle(QStringLiteral("Wayland Session Required"));
+
+        if (portalState == PortalManager::PortalState::CreatingSession ||
+            portalState == PortalManager::PortalState::SelectingDevices ||
+            portalState == PortalManager::PortalState::Starting) {
+            msgBox.setText(QStringLiteral(
+                "The Wayland RemoteDesktop session is still waiting for authorization.\n\n"
+                "Details: %1\n\n"
+                "If the KDE/Wayland authorization dialog did not appear, "
+                "you can retry the request."
+            ).arg(statusMsg));
+        } else {
+            msgBox.setText(QStringLiteral(
+                "The Wayland RemoteDesktop session is not active.\n\n"
+                "Details: %1\n\n"
+                "Click \"Authorize Wayland\" to request pointer access. "
+                "If the system dialog still does not appear after a recent Qt/Plasma update, "
+                "restart plasma-xdg-desktop-portal-kde or your desktop session."
+            ).arg(statusMsg));
+        }
+
+        QPushButton* authButton = msgBox.addButton(QStringLiteral("Authorize Wayland"), QMessageBox::AcceptRole);
+        msgBox.addButton(QStringLiteral("Close"), QMessageBox::RejectRole);
+        msgBox.exec();
+
+        if (msgBox.clickedButton() == authButton) {
+            onAuthorizeWaylandClicked();
+        }
         return;
     }
 
@@ -602,9 +648,51 @@ void MainWindow::onStopClicked() {
     m_clickController->stop(ClickController::StopReason::Manual);
 }
 
+void MainWindow::onAuthorizeWaylandClicked() {
+    m_portalManager->retryRemoteDesktopSession();
+}
+
+void MainWindow::updatePortalStatusUi(PortalManager::PortalState state, const QString& message) {
+    if (!m_portalStatusLabel || !m_authorizeButton) {
+        return;
+    }
+
+    switch (state) {
+        case PortalManager::PortalState::Active:
+            m_portalStatusLabel->setText(QStringLiteral("Wayland: Session active"));
+            m_portalStatusLabel->setStyleSheet(QStringLiteral("color: #27ae60; font-weight: bold;"));
+            m_authorizeButton->setText(QStringLiteral("Session OK"));
+            m_authorizeButton->setEnabled(false);
+            break;
+        case PortalManager::PortalState::CreatingSession:
+        case PortalManager::PortalState::SelectingDevices:
+        case PortalManager::PortalState::Starting:
+            m_portalStatusLabel->setText(QStringLiteral("Wayland: %1").arg(m_portalManager->stateString()));
+            m_portalStatusLabel->setStyleSheet(QStringLiteral("color: #e67e22; font-weight: bold;"));
+            m_authorizeButton->setText(QStringLiteral("Retry"));
+            m_authorizeButton->setEnabled(true);
+            break;
+        case PortalManager::PortalState::Refused:
+        case PortalManager::PortalState::Cancelled:
+        case PortalManager::PortalState::Closed:
+        case PortalManager::PortalState::Error:
+            m_portalStatusLabel->setText(QStringLiteral("Wayland: %1").arg(m_portalManager->stateString()));
+            m_portalStatusLabel->setStyleSheet(QStringLiteral("color: #c0392b; font-weight: bold;"));
+            m_authorizeButton->setText(QStringLiteral("Authorize Wayland"));
+            m_authorizeButton->setEnabled(true);
+            break;
+        case PortalManager::PortalState::Uninitialized:
+            m_portalStatusLabel->setText(QStringLiteral("Wayland: Not initialized"));
+            m_portalStatusLabel->setStyleSheet(QStringLiteral("color: #7f8c8d;"));
+            m_authorizeButton->setText(QStringLiteral("Authorize Wayland"));
+            m_authorizeButton->setEnabled(true);
+            break;
+    }
+    m_portalStatusLabel->setToolTip(message);
+}
+
 void MainWindow::onPortalStateChanged(PortalManager::PortalState state, const QString& message) {
-    Q_UNUSED(state);
-    Q_UNUSED(message);
+    updatePortalStatusUi(state, message);
     if (m_debugDialog && m_debugDialog->isVisible()) {
         m_debugDialog->refreshInfo();
     }
