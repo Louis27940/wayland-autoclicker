@@ -1,17 +1,19 @@
 #pragma once
 
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
-#include <QElapsedTimer>
-#include <chrono>
 
+class QGroupBox;
+class QHBoxLayout;
 class PortalManager;
 class ClickController;
 
 class DebugDialog : public QDialog {
     Q_OBJECT
+    Q_DISABLE_COPY_MOVE(DebugDialog)
 
 public:
     struct MemoryInfo {
@@ -22,8 +24,8 @@ public:
         int threads{1};
     };
 
-    static MemoryInfo readProcessMemory();
-    static QString formatKb(qint64 kb);
+    [[nodiscard]] static MemoryInfo readProcessMemory();
+    [[nodiscard]] static QString formatKb(qint64 kb);
 
     explicit DebugDialog(
         const PortalManager* portalManager,
@@ -41,6 +43,15 @@ protected:
     void hideEvent(QHideEvent* event) override;
 
 private:
+    QGroupBox* createMemoryGroup(QWidget* parentWidget);
+    QGroupBox* createPortalGroup(QWidget* parentWidget);
+    QGroupBox* createEngineGroup(QWidget* parentWidget);
+    QHBoxLayout* createButtonsLayout();
+
+    void refreshProcessInfo();
+    void refreshPortalInfo();
+    void refreshEngineInfo();
+
     const PortalManager* m_portalManager{nullptr};
     const ClickController* m_clickController{nullptr};
     QTimer* m_refreshTimer{nullptr};

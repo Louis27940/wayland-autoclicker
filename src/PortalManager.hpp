@@ -1,17 +1,17 @@
 #pragma once
 
-#include <QObject>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusMetaType>
 #include <QDBusObjectPath>
 #include <QDBusPendingCallWatcher>
-#include <QVariantMap>
+#include <QObject>
 #include <QString>
 #include <QTimer>
-#include <QDBusArgument>
-#include <QDBusMetaType>
+#include <QVariantMap>
 #include <atomic>
-#include <memory>
+#include <cstdint>
 #include <mutex>
 #include "InputInjector.hpp"
 
@@ -26,9 +26,10 @@ const QDBusArgument &operator>>(const QDBusArgument &argument, PortalShortcut &s
 
 class PortalManager : public QObject, public InputInjector {
     Q_OBJECT
+    Q_DISABLE_COPY_MOVE(PortalManager)
 
 public:
-    enum class PortalState {
+    enum class PortalState : std::uint8_t {
         Uninitialized,
         CreatingSession,
         SelectingDevices,
@@ -37,7 +38,7 @@ public:
         Refused,
         Cancelled,
         Closed,
-        Error
+        Error,
     };
     Q_ENUM(PortalState)
 
@@ -45,8 +46,8 @@ public:
     ~PortalManager() override;
 
     // InputInjector interface implementation (thread-safe for worker thread)
-    bool sendButton(uint32_t button, bool pressed) override;
-    bool sendMotion(double dx, double dy) override;
+    [[nodiscard]] bool sendButton(uint32_t button, bool pressed) override;
+    [[nodiscard]] bool sendMotion(double dx, double dy) override;
 
     [[nodiscard]] PortalState state() const;
     [[nodiscard]] QString stateString() const;
@@ -64,8 +65,8 @@ public:
     void setRequestTimeoutsForTesting(int nonInteractiveMs, int interactiveMs);
     void setPortalServiceForTesting(const QString& serviceName);
 
-    static QString formatTriggerForXdg(const QString& trigger);
-    static QString generateToken(const QString& prefix);
+    [[nodiscard]] static QString formatTriggerForXdg(const QString& trigger);
+    [[nodiscard]] static QString generateToken(const QString& prefix);
 
 public slots:
     void initRemoteDesktopSession(const QString& savedRestoreToken = QString{});
@@ -105,27 +106,33 @@ private slots:
     void onScRequestTimeout();
 
 private:
-    QString expectedRequestPath(const QString& token) const;
+    [[nodiscard]] static QString expectedRequestPath(const QString& token);
+    [[nodiscard]] QString portalService() const;
     void setRdStateAndEmit(PortalState newState, const QString& message);
     void startRemoteDesktopSessionInternal();
 
     void subscribeRdRequest(const QString& tokenPrefix);
     void cleanupPendingRdRequest(bool closeOnPortal);
-    void cleanupRdSession(bool closeOnPortal, bool synchronous = false);
+    void cleanupRdSession(bool closeOnPortal);
     void handleRdCallFinished(
         QDBusPendingCallWatcher* watcher,
         const QString& expectedPath,
         quint64 generation
     );
+    void handleRdFailureResponse();
+    void handleRdSessionCreated(const QVariantMap& results);
+    void handleRdSessionStarted(const QVariantMap& results);
 
     void subscribeScRequest(const QString& tokenPrefix);
     void cleanupPendingScRequest(bool closeOnPortal);
-    void cleanupScSession(bool closeOnPortal, bool synchronous = false);
+    void cleanupScSession(bool closeOnPortal);
     void handleScCallFinished(
         QDBusPendingCallWatcher* watcher,
         const QString& expectedPath,
         quint64 generation
     );
+    void handleScSessionCreated(const QVariantMap& results);
+    void handleScShortcutsBound(const QVariantMap& results);
 
     void requestSelectDevices();
     void requestStartRemoteDesktop();
@@ -156,8 +163,8 @@ private:
     QTimer* m_rdTimeoutTimer{nullptr};
     QTimer* m_scTimeoutTimer{nullptr};
     QString m_portalService{QStringLiteral("org.freedesktop.portal.Desktop")};
-    int m_nonInteractiveTimeoutMs{10000};
-    int m_interactiveTimeoutMs{60000};
+    std::atomic<int> m_nonInteractiveTimeoutMs{10000};
+    std::atomic<int> m_interactiveTimeoutMs{60000};
     quint64 m_rdGeneration{0};
     quint64 m_scGeneration{0};
 };

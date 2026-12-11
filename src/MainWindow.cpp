@@ -1,15 +1,25 @@
 #include "MainWindow.hpp"
 #include "DebugDialog.hpp"
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGridLayout>
-#include <QFormLayout>
-#include <QMessageBox>
 #include <QApplication>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QMessageBox>
 #include <QTimer>
 #include <QToolTip>
+#include <QVBoxLayout>
 #include <linux/input-event-codes.h>
+#include <array>
+#include <stdexcept>
+
+namespace {
+constexpr int64_t kMsPerHour = 3600000LL;
+constexpr int64_t kMsPerMinute = 60000LL;
+constexpr int64_t kMsPerSecond = 1000LL;
+constexpr int kSecondsPerHour = 3600;
+constexpr int kSecondsPerMinute = 60;
+} // namespace
 
 MainWindow::MainWindow(
     PortalManager* portalManager,
@@ -23,46 +33,14 @@ MainWindow::MainWindow(
     m_settings(settings),
     m_trayController(trayController) {
 
+    if (m_portalManager == nullptr || m_clickController == nullptr ||
+        m_settings == nullptr || m_trayController == nullptr) {
+        throw std::invalid_argument("MainWindow requires non-null core dependencies");
+    }
+
     setupUi();
     loadSettings();
-
-    // Portal connections
-    connect(m_portalManager, &PortalManager::stateChanged, this, &MainWindow::onPortalStateChanged);
-    connect(m_portalManager, &PortalManager::shortcutsStateChanged, this, &MainWindow::onShortcutsStateChanged);
-    connect(m_portalManager, &PortalManager::effectiveShortcutsUpdated, this, &MainWindow::onEffectiveShortcutsUpdated);
-    connect(m_portalManager, &PortalManager::restoreTokenUpdated, m_settings, &Settings::setRestoreToken);
-    connect(m_portalManager, &PortalManager::sessionClosed, this, [this] {
-        m_clickController->stop(ClickController::StopReason::SessionClosed);
-    });
-
-    // Shortcuts triggered
-    connect(m_portalManager, &PortalManager::toggleShortcutTriggered, this, [this] {
-        if (m_clickController->isRunning()) {
-            onStopClicked();
-        } else {
-            onStartClicked();
-        }
-    });
-    connect(m_portalManager, &PortalManager::stopShortcutTriggered, this, &MainWindow::onStopClicked);
-
-    // Controller connections
-    connect(m_clickController, &ClickController::runStarted, this, &MainWindow::onRunStarted);
-    connect(m_clickController, &ClickController::runFinished, this, &MainWindow::onRunFinished);
-    connect(m_clickController, &ClickController::countdownTick, this, &MainWindow::onCountdownTick);
-    connect(m_clickController, &ClickController::autoStopTick, this, &MainWindow::onAutoStopTick);
-    connect(m_clickController, &ClickController::injectionErrorOccurred, this, &MainWindow::onInjectionError);
-
-    // Tray connections
-    connect(m_trayController, &TrayController::toggleWindowRequested, this, [this] {
-        if (isVisible()) {
-            hide();
-        } else {
-            showNormal();
-            activateWindow();
-        }
-    });
-    connect(m_trayController, &TrayController::stopRequested, this, &MainWindow::onStopClicked);
-    connect(m_trayController, &TrayController::quitRequested, qApp, &QApplication::quit);
+    connectBackendSignals();
 
     // Initialize portals once the event loop is active and the window is shown
     updatePortalStatusUi(m_portalManager->state(), m_portalManager->lastStatusMessage());
@@ -76,6 +54,42 @@ MainWindow::~MainWindow() {
     saveSettings();
 }
 
+void MainWindow::connectBackendSignals() {
+    connect(m_portalManager, &PortalManager::stateChanged, this, &MainWindow::onPortalStateChanged);
+    connect(m_portalManager, &PortalManager::shortcutsStateChanged, this, &MainWindow::onShortcutsStateChanged);
+    connect(m_portalManager, &PortalManager::effectiveShortcutsUpdated, this, &MainWindow::onEffectiveShortcutsUpdated);
+    connect(m_portalManager, &PortalManager::restoreTokenUpdated, m_settings, &Settings::setRestoreToken);
+    connect(m_portalManager, &PortalManager::sessionClosed, this, [this] {
+        m_clickController->stop(ClickController::StopReason::SessionClosed);
+    });
+
+    connect(m_portalManager, &PortalManager::toggleShortcutTriggered, this, [this] {
+        if (m_clickController->isRunning()) {
+            onStopClicked();
+        } else {
+            onStartClicked();
+        }
+    });
+    connect(m_portalManager, &PortalManager::stopShortcutTriggered, this, &MainWindow::onStopClicked);
+
+    connect(m_clickController, &ClickController::runStarted, this, &MainWindow::onRunStarted);
+    connect(m_clickController, &ClickController::runFinished, this, &MainWindow::onRunFinished);
+    connect(m_clickController, &ClickController::countdownTick, this, &MainWindow::onCountdownTick);
+    connect(m_clickController, &ClickController::autoStopTick, this, &MainWindow::onAutoStopTick);
+    connect(m_clickController, &ClickController::injectionErrorOccurred, this, &MainWindow::onInjectionError);
+
+    connect(m_trayController, &TrayController::toggleWindowRequested, this, [this] {
+        if (isVisible()) {
+            hide();
+        } else {
+            showNormal();
+            activateWindow();
+        }
+    });
+    connect(m_trayController, &TrayController::stopRequested, this, &MainWindow::onStopClicked);
+    connect(m_trayController, &TrayController::quitRequested, qApp, &QApplication::quit);
+}
+
 void MainWindow::setupUi() {
     setWindowTitle(QStringLiteral("Wayland Autoclicker (KDE Plasma 6)"));
     setFixedSize(520, 540);
@@ -85,7 +99,17 @@ void MainWindow::setupUi() {
     mainLayout->setSpacing(10);
     mainLayout->setContentsMargins(12, 12, 12, 12);
 
-    // 1. GroupBox "Click Interval"
+    mainLayout->addWidget(createIntervalGroup());
+    mainLayout->addLayout(createOptionsRow());
+    mainLayout->addWidget(createShortcutsGroup());
+    mainLayout->addLayout(createActionButtonsLayout());
+    mainLayout->addWidget(createStatusGroup());
+
+    setCentralWidget(centralWidget);
+    connectUiSignals();
+}
+
+QGroupBox* MainWindow::createIntervalGroup() {
     auto* intervalGroup = new QGroupBox(QStringLiteral("Click Interval"), this);
     auto* intervalGrid = new QGridLayout(intervalGroup);
 
@@ -103,27 +127,25 @@ void MainWindow::setupUi() {
     intervalGrid->addWidget(m_secondsSpinBox, 0, 2);
     intervalGrid->addWidget(m_msecsSpinBox, 0, 3);
 
-    auto* l1 = new QLabel(QStringLiteral("Hours"), this);
-    l1->setAlignment(Qt::AlignCenter);
-    auto* l2 = new QLabel(QStringLiteral("Minutes"), this);
-    l2->setAlignment(Qt::AlignCenter);
-    auto* l3 = new QLabel(QStringLiteral("Seconds"), this);
-    l3->setAlignment(Qt::AlignCenter);
-    auto* l4 = new QLabel(QStringLiteral("Milliseconds"), this);
-    l4->setAlignment(Qt::AlignCenter);
+    const std::array<QString, 4> labels{
+        QStringLiteral("Hours"),
+        QStringLiteral("Minutes"),
+        QStringLiteral("Seconds"),
+        QStringLiteral("Milliseconds"),
+    };
+    for (size_t col = 0; col < labels.size(); ++col) {
+        auto* label = new QLabel(labels.at(col), this);
+        label->setAlignment(Qt::AlignCenter);
+        intervalGrid->addWidget(label, 1, static_cast<int>(col));
+    }
 
-    intervalGrid->addWidget(l1, 1, 0);
-    intervalGrid->addWidget(l2, 1, 1);
-    intervalGrid->addWidget(l3, 1, 2);
-    intervalGrid->addWidget(l4, 1, 3);
+    return intervalGroup;
+}
 
-    mainLayout->addWidget(intervalGroup);
-
-    // 2. Middle Row: Options & More Options
+QHBoxLayout* MainWindow::createOptionsRow() {
     auto* middleLayout = new QHBoxLayout();
     middleLayout->setSpacing(10);
 
-    // Left Column: Options
     auto* optionsGroup = new QGroupBox(QStringLiteral("Options"), this);
     auto* optionsForm = new QFormLayout(optionsGroup);
 
@@ -144,14 +166,11 @@ void MainWindow::setupUi() {
     optionsForm->addRow(QStringLiteral("Mode:"), m_modeCombo);
     optionsForm->addRow(QStringLiteral("Jitter (±):"), m_jitterSpinBox);
 
-    middleLayout->addWidget(optionsGroup);
-
-    // Right Column: More Options / Safety
     auto* moreGroup = new QGroupBox(QStringLiteral("More Options / Safety"), this);
     auto* moreForm = new QFormLayout(moreGroup);
 
     m_autoStopSpinBox = new QSpinBox(this);
-    m_autoStopSpinBox->setRange(0, 86400); // Up to 24h
+    m_autoStopSpinBox->setRange(0, 86400);
     m_autoStopSpinBox->setSpecialValueText(QStringLiteral("Disabled"));
     m_autoStopSpinBox->setSuffix(QStringLiteral(" s"));
 
@@ -165,10 +184,12 @@ void MainWindow::setupUi() {
     moreForm->addRow(QStringLiteral("Countdown:"), m_countdownSpinBox);
     moreForm->addRow(m_minimizeTrayCheck);
 
+    middleLayout->addWidget(optionsGroup);
     middleLayout->addWidget(moreGroup);
-    mainLayout->addLayout(middleLayout);
+    return middleLayout;
+}
 
-    // 3. GroupBox "Global Shortcuts"
+QGroupBox* MainWindow::createShortcutsGroup() {
     auto* shortcutsGroup = new QGroupBox(QStringLiteral("Global Shortcuts"), this);
     auto* shortcutsLayout = new QHBoxLayout(shortcutsGroup);
     shortcutsLayout->setSpacing(8);
@@ -191,10 +212,10 @@ void MainWindow::setupUi() {
 
     m_toggleShortcutEdit->installEventFilter(this);
     m_stopShortcutEdit->installEventFilter(this);
+    return shortcutsGroup;
+}
 
-    mainLayout->addWidget(shortcutsGroup);
-
-    // 4. Action Buttons
+QHBoxLayout* MainWindow::createActionButtonsLayout() {
     auto* buttonsLayout = new QHBoxLayout();
     buttonsLayout->setSpacing(12);
 
@@ -217,9 +238,10 @@ void MainWindow::setupUi() {
 
     buttonsLayout->addWidget(m_startButton);
     buttonsLayout->addWidget(m_stopButton);
-    mainLayout->addLayout(buttonsLayout);
+    return buttonsLayout;
+}
 
-    // 5. Status Footer
+QGroupBox* MainWindow::createStatusGroup() {
     auto* statusGroup = new QGroupBox(QStringLiteral("Status"), this);
     auto* statusGroupLayout = new QVBoxLayout(statusGroup);
     statusGroupLayout->setSpacing(6);
@@ -244,11 +266,10 @@ void MainWindow::setupUi() {
 
     statusGroupLayout->addLayout(runStatusLayout);
     statusGroupLayout->addLayout(portalStatusLayout);
+    return statusGroup;
+}
 
-    mainLayout->addWidget(statusGroup);
-    setCentralWidget(centralWidget);
-
-    // Signal connections for UI widgets
+void MainWindow::connectUiSignals() {
     connect(m_hoursSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onIntervalSpinBoxChanged);
     connect(m_minutesSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onIntervalSpinBoxChanged);
     connect(m_secondsSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onIntervalSpinBoxChanged);
@@ -278,11 +299,15 @@ void MainWindow::loadSettings() {
     setSpinBoxesFromInterval(m_settings->interval());
     m_jitterSpinBox->setValue(static_cast<int>(m_settings->jitter().count()));
 
-    int btnIdx = m_mouseButtonCombo->findData(m_settings->mouseButton());
-    if (btnIdx >= 0) m_mouseButtonCombo->setCurrentIndex(btnIdx);
+    const int btnIdx = m_mouseButtonCombo->findData(m_settings->mouseButton());
+    if (btnIdx >= 0) {
+        m_mouseButtonCombo->setCurrentIndex(btnIdx);
+    }
 
-    int modeIdx = m_modeCombo->findData(static_cast<int>(m_settings->mode()));
-    if (modeIdx >= 0) m_modeCombo->setCurrentIndex(modeIdx);
+    const int modeIdx = m_modeCombo->findData(static_cast<int>(m_settings->mode()));
+    if (modeIdx >= 0) {
+        m_modeCombo->setCurrentIndex(modeIdx);
+    }
 
     m_autoStopSpinBox->setValue(static_cast<int>(m_settings->autoStopLimit().count()));
     m_countdownSpinBox->setValue(static_cast<int>(m_settings->startCountdown().count()));
@@ -291,12 +316,11 @@ void MainWindow::loadSettings() {
     QString toggleKey = m_settings->toggleShortcut();
     QString stopKey = m_settings->stopShortcut();
 
-    QString dummyReason;
-    if (!isSequenceValidForGlobal(QKeySequence(toggleKey), dummyReason)) {
+    if (!validateGlobalSequence(QKeySequence(toggleKey)).valid) {
         toggleKey = QStringLiteral("F6");
         m_settings->setToggleShortcut(toggleKey);
     }
-    if (!isSequenceValidForGlobal(QKeySequence(stopKey), dummyReason)) {
+    if (!validateGlobalSequence(QKeySequence(stopKey)).valid) {
         stopKey = QStringLiteral("F7");
         m_settings->setStopShortcut(stopKey);
     }
@@ -329,16 +353,15 @@ void MainWindow::saveSettings() {
     m_settings->setStartCountdown(std::chrono::seconds(m_countdownSpinBox->value()));
     m_settings->setMinimizeToTrayOnStart(m_minimizeTrayCheck->isChecked());
 
-    QString toggleKey = m_toggleShortcutEdit->keySequence().toString();
-    QString stopKey = m_stopShortcutEdit->keySequence().toString();
+    const QString toggleKey = m_toggleShortcutEdit->keySequence().toString();
+    const QString stopKey = m_stopShortcutEdit->keySequence().toString();
 
-    QString dummy;
-    if (isSequenceValidForGlobal(QKeySequence(toggleKey), dummy)) {
+    if (validateGlobalSequence(QKeySequence(toggleKey)).valid) {
         m_settings->setToggleShortcut(toggleKey);
     } else {
         m_settings->setToggleShortcut(m_lastValidToggle);
     }
-    if (isSequenceValidForGlobal(QKeySequence(stopKey), dummy)) {
+    if (validateGlobalSequence(QKeySequence(stopKey)).valid) {
         m_settings->setStopShortcut(stopKey);
     } else {
         m_settings->setStopShortcut(m_lastValidStop);
@@ -348,61 +371,65 @@ void MainWindow::saveSettings() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::KeyPress && (watched == m_toggleShortcutEdit || watched == m_stopShortcutEdit)) {
-        auto* keyEvent = static_cast<QKeyEvent*>(event);
-        int key = keyEvent->key();
+    if (event != nullptr && event->type() == QEvent::KeyPress &&
+        (watched == m_toggleShortcutEdit || watched == m_stopShortcutEdit)) {
+        const auto* keyEvent = dynamic_cast<const QKeyEvent*>(event);
+        if (keyEvent == nullptr) {
+            return QMainWindow::eventFilter(watched, event);
+        }
+        const int key = keyEvent->key();
         if (key == Qt::Key_NumLock || key == Qt::Key_CapsLock || key == Qt::Key_ScrollLock) {
             auto* edit = qobject_cast<QWidget*>(watched);
             QToolTip::showText(
-                edit ? edit->mapToGlobal(QPoint(0, edit->height())) : QCursor::pos(),
+                edit != nullptr ? edit->mapToGlobal(QPoint(0, edit->height())) : QCursor::pos(),
                 QStringLiteral("Lock keys (NumLock, CapsLock, ScrollLock) are not allowed"),
                 edit
             );
-            return true; // Drop event completely
+            return true;
         }
     }
     return QMainWindow::eventFilter(watched, event);
 }
 
-bool MainWindow::isSequenceValidForGlobal(const QKeySequence& seq, QString& reason) {
+MainWindow::ShortcutValidation MainWindow::validateGlobalSequence(const QKeySequence& seq) {
     if (seq.isEmpty()) {
-        reason = QStringLiteral("Shortcut cannot be empty.");
-        return false;
+        return {.valid = false, .reason = QStringLiteral("Shortcut cannot be empty.")};
     }
-    QKeyCombination comb = seq[0];
-    auto mods = comb.keyboardModifiers();
-    auto key = comb.key();
+    const QKeyCombination comb = seq[0]; // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access) -- guarded by seq.isEmpty()
+    const auto mods = comb.keyboardModifiers();
+    const auto key = comb.key();
 
     if (key == Qt::Key_NumLock || key == Qt::Key_CapsLock || key == Qt::Key_ScrollLock) {
-        reason = QStringLiteral("Lock keys (NumLock, CapsLock, ScrollLock) are not allowed as triggers.");
-        return false;
+        return {
+            .valid = false,
+            .reason = QStringLiteral("Lock keys (NumLock, CapsLock, ScrollLock) are not allowed as triggers."),
+        };
     }
 
     if (key == Qt::Key_Control || key == Qt::Key_Alt || key == Qt::Key_Shift || key == Qt::Key_Meta ||
         key == Qt::Key_Super_L || key == Qt::Key_Super_R) {
-        reason = QStringLiteral("A modifier alone is not a complete shortcut.");
-        return false;
+        return {.valid = false, .reason = QStringLiteral("A modifier alone is not a complete shortcut.")};
     }
 
-    bool isFunctionKey = (key >= Qt::Key_F1 && key <= Qt::Key_F35) ||
-                         key == Qt::Key_Pause || key == Qt::Key_Print;
-    bool hasModifier = mods.testFlag(Qt::ControlModifier) ||
-                       mods.testFlag(Qt::AltModifier) ||
-                       mods.testFlag(Qt::MetaModifier);
+    const bool isFunctionKey = (key >= Qt::Key_F1 && key <= Qt::Key_F35) ||
+                               key == Qt::Key_Pause || key == Qt::Key_Print;
+    const bool hasModifier = mods.testFlag(Qt::ControlModifier) ||
+                             mods.testFlag(Qt::AltModifier) ||
+                             mods.testFlag(Qt::MetaModifier);
 
     if (!isFunctionKey && !hasModifier) {
-        reason = QStringLiteral("A global shortcut requires a function key (F1-F12) or a modifier (e.g., Ctrl+O, Alt+S, Meta+O). Bare letters and symbols cannot be intercepted globally.");
-        return false;
+        return {
+            .valid = false,
+            .reason = QStringLiteral("A global shortcut requires a function key (F1-F12) or a modifier (e.g., Ctrl+O, Alt+S, Meta+O). Bare letters and symbols cannot be intercepted globally."),
+        };
     }
 
-    return true;
+    return {.valid = true, .reason = {}};
 }
 
 void MainWindow::validateShortcutInputs() {
-    QString toggleReason;
-    bool toggleValid = isSequenceValidForGlobal(m_toggleShortcutEdit->keySequence(), toggleReason);
-    QString stopReason;
-    bool stopValid = isSequenceValidForGlobal(m_stopShortcutEdit->keySequence(), stopReason);
+    const auto [toggleValid, toggleReason] = validateGlobalSequence(m_toggleShortcutEdit->keySequence());
+    const auto [stopValid, stopReason] = validateGlobalSequence(m_stopShortcutEdit->keySequence());
 
     if (!toggleValid) {
         m_toggleShortcutEdit->setStyleSheet(QStringLiteral("border: 2px solid #e74c3c; background-color: #3d1f1f; color: white;"));
@@ -420,34 +447,33 @@ void MainWindow::validateShortcutInputs() {
         m_stopShortcutEdit->setToolTip(QStringLiteral(""));
     }
 
-    bool bothValid = toggleValid && stopValid;
+    const bool bothValid = toggleValid && stopValid;
     m_applyShortcutsButton->setEnabled(bothValid);
-    if (!bothValid) {
-        m_applyShortcutsButton->setToolTip(toggleValid ? stopReason : toggleReason);
-    } else {
+    if (bothValid) {
         m_applyShortcutsButton->setToolTip(QStringLiteral(""));
+    } else if (!toggleValid) {
+        m_applyShortcutsButton->setToolTip(toggleReason);
+    } else {
+        m_applyShortcutsButton->setToolTip(stopReason);
     }
 }
 
 void MainWindow::onToggleShortcutChanged(const QKeySequence& seq) {
-    QString reason;
-    if (isSequenceValidForGlobal(seq, reason)) {
+    if (validateGlobalSequence(seq).valid) {
         m_lastValidToggle = seq.toString();
     }
     validateShortcutInputs();
 }
 
 void MainWindow::onStopShortcutChanged(const QKeySequence& seq) {
-    QString reason;
-    if (isSequenceValidForGlobal(seq, reason)) {
+    if (validateGlobalSequence(seq).valid) {
         m_lastValidStop = seq.toString();
     }
     validateShortcutInputs();
 }
 
 void MainWindow::onToggleEditingFinished() {
-    QString reason;
-    if (!isSequenceValidForGlobal(m_toggleShortcutEdit->keySequence(), reason)) {
+    if (const auto [valid, reason] = validateGlobalSequence(m_toggleShortcutEdit->keySequence()); !valid) {
         m_toggleShortcutEdit->blockSignals(true);
         m_toggleShortcutEdit->setKeySequence(QKeySequence(m_lastValidToggle));
         m_toggleShortcutEdit->blockSignals(false);
@@ -461,8 +487,7 @@ void MainWindow::onToggleEditingFinished() {
 }
 
 void MainWindow::onStopEditingFinished() {
-    QString reason;
-    if (!isSequenceValidForGlobal(m_stopShortcutEdit->keySequence(), reason)) {
+    if (const auto [valid, reason] = validateGlobalSequence(m_stopShortcutEdit->keySequence()); !valid) {
         m_stopShortcutEdit->blockSignals(true);
         m_stopShortcutEdit->setKeySequence(QKeySequence(m_lastValidStop));
         m_stopShortcutEdit->blockSignals(false);
@@ -476,21 +501,20 @@ void MainWindow::onStopEditingFinished() {
 }
 
 void MainWindow::onApplyShortcutsClicked() {
-    auto toggleSeq = m_toggleShortcutEdit->keySequence();
-    auto stopSeq = m_stopShortcutEdit->keySequence();
+    const auto toggleSeq = m_toggleShortcutEdit->keySequence();
+    const auto stopSeq = m_stopShortcutEdit->keySequence();
 
-    QString reason;
-    if (!isSequenceValidForGlobal(toggleSeq, reason)) {
+    if (const auto [valid, reason] = validateGlobalSequence(toggleSeq); !valid) {
         QMessageBox::warning(this, QStringLiteral("Invalid Toggle Shortcut"), reason);
         return;
     }
-    if (!isSequenceValidForGlobal(stopSeq, reason)) {
+    if (const auto [valid, reason] = validateGlobalSequence(stopSeq); !valid) {
         QMessageBox::warning(this, QStringLiteral("Invalid Stop Shortcut"), reason);
         return;
     }
 
-    QString toggleKey = toggleSeq.toString();
-    QString stopKey = stopSeq.toString();
+    const QString toggleKey = toggleSeq.toString();
+    const QString stopKey = stopSeq.toString();
 
     m_lastValidToggle = toggleKey;
     m_lastValidStop = stopKey;
@@ -502,64 +526,56 @@ void MainWindow::onApplyShortcutsClicked() {
     m_startButton->setText(QStringLiteral("Start (%1)").arg(toggleKey));
     m_stopButton->setText(QStringLiteral("Stop (%1)").arg(stopKey));
     m_startButton->update();
-    m_startButton->repaint();
     m_stopButton->update();
-    m_stopButton->repaint();
 
     m_portalManager->rebindShortcuts(toggleKey, stopKey);
 }
 
 void MainWindow::onEffectiveShortcutsUpdated(const QString& toggleKey, const QString& stopKey) {
-    QString effToggle = toggleKey;
-    QString effStop = stopKey;
-
-    QString dummy;
-    if (isSequenceValidForGlobal(QKeySequence(effToggle), dummy)) {
-        m_lastValidToggle = effToggle;
+    if (validateGlobalSequence(QKeySequence(toggleKey)).valid) {
+        m_lastValidToggle = toggleKey;
     }
-    if (isSequenceValidForGlobal(QKeySequence(effStop), dummy)) {
-        m_lastValidStop = effStop;
+    if (validateGlobalSequence(QKeySequence(stopKey)).valid) {
+        m_lastValidStop = stopKey;
     }
 
     m_toggleShortcutEdit->blockSignals(true);
     m_stopShortcutEdit->blockSignals(true);
-    m_toggleShortcutEdit->setKeySequence(QKeySequence(effToggle));
-    m_stopShortcutEdit->setKeySequence(QKeySequence(effStop));
+    m_toggleShortcutEdit->setKeySequence(QKeySequence(toggleKey));
+    m_stopShortcutEdit->setKeySequence(QKeySequence(stopKey));
     m_toggleShortcutEdit->blockSignals(false);
     m_stopShortcutEdit->blockSignals(false);
 
-    m_settings->setToggleShortcut(effToggle);
-    m_settings->setStopShortcut(effStop);
+    m_settings->setToggleShortcut(toggleKey);
+    m_settings->setStopShortcut(stopKey);
     m_settings->sync();
 
-    m_startButton->setText(QStringLiteral("Start (%1)").arg(effToggle));
-    m_stopButton->setText(QStringLiteral("Stop (%1)").arg(effStop));
+    m_startButton->setText(QStringLiteral("Start (%1)").arg(toggleKey));
+    m_stopButton->setText(QStringLiteral("Stop (%1)").arg(stopKey));
     m_startButton->update();
-    m_startButton->repaint();
     m_stopButton->update();
-    m_stopButton->repaint();
 
     validateShortcutInputs();
 }
 
 std::chrono::milliseconds MainWindow::calculateTotalInterval() const {
-    int64_t total = m_hoursSpinBox->value() * 3600000LL
-                  + m_minutesSpinBox->value() * 60000LL
-                  + m_secondsSpinBox->value() * 1000LL
-                  + m_msecsSpinBox->value();
+    const int64_t total = (m_hoursSpinBox->value() * kMsPerHour)
+                        + (m_minutesSpinBox->value() * kMsPerMinute)
+                        + (m_secondsSpinBox->value() * kMsPerSecond)
+                        + m_msecsSpinBox->value();
     return TimingPolicy::clampInterval(std::chrono::milliseconds{total});
 }
 
 void MainWindow::setSpinBoxesFromInterval(std::chrono::milliseconds interval) {
-    auto clamped = TimingPolicy::clampInterval(interval);
+    const auto clamped = TimingPolicy::clampInterval(interval);
     int64_t ms = clamped.count();
 
-    int hours = static_cast<int>(ms / 3600000LL);
-    ms %= 3600000LL;
-    int minutes = static_cast<int>(ms / 60000LL);
-    ms %= 60000LL;
-    int seconds = static_cast<int>(ms / 1000LL);
-    ms %= 1000LL;
+    const int hours = static_cast<int>(ms / kMsPerHour);
+    ms %= kMsPerHour;
+    const int minutes = static_cast<int>(ms / kMsPerMinute);
+    ms %= kMsPerMinute;
+    const int seconds = static_cast<int>(ms / kMsPerSecond);
+    ms %= kMsPerSecond;
 
     m_hoursSpinBox->blockSignals(true);
     m_minutesSpinBox->blockSignals(true);
@@ -578,8 +594,8 @@ void MainWindow::setSpinBoxesFromInterval(std::chrono::milliseconds interval) {
 }
 
 void MainWindow::updateJitterMax() {
-    auto totalInterval = calculateTotalInterval();
-    int maxJitter = static_cast<int>(totalInterval.count() / 2);
+    const auto totalInterval = calculateTotalInterval();
+    const int maxJitter = static_cast<int>(totalInterval.count() / 2);
     m_jitterSpinBox->setMaximum(maxJitter);
 }
 
@@ -589,7 +605,7 @@ void MainWindow::onIntervalSpinBoxChanged() {
 }
 
 void MainWindow::onOptionChanged() {
-    auto interval = calculateTotalInterval();
+    const auto interval = calculateTotalInterval();
     m_clickController->setInterval(interval);
     m_clickController->setJitter(std::chrono::milliseconds(m_jitterSpinBox->value()));
     m_clickController->setMouseButton(m_mouseButtonCombo->currentData().toUInt());
@@ -626,7 +642,7 @@ void MainWindow::onStartClicked() {
             ).arg(statusMsg));
         }
 
-        QPushButton* authButton = msgBox.addButton(QStringLiteral("Authorize Wayland"), QMessageBox::AcceptRole);
+        const QPushButton* const authButton = msgBox.addButton(QStringLiteral("Authorize Wayland"), QMessageBox::AcceptRole);
         msgBox.addButton(QStringLiteral("Close"), QMessageBox::RejectRole);
         msgBox.exec();
 
@@ -653,7 +669,7 @@ void MainWindow::onAuthorizeWaylandClicked() {
 }
 
 void MainWindow::updatePortalStatusUi(PortalManager::PortalState state, const QString& message) {
-    if (!m_portalStatusLabel || !m_authorizeButton) {
+    if (m_portalStatusLabel == nullptr || m_authorizeButton == nullptr) {
         return;
     }
 
@@ -693,7 +709,7 @@ void MainWindow::updatePortalStatusUi(PortalManager::PortalState state, const QS
 
 void MainWindow::onPortalStateChanged(PortalManager::PortalState state, const QString& message) {
     updatePortalStatusUi(state, message);
-    if (m_debugDialog && m_debugDialog->isVisible()) {
+    if (m_debugDialog != nullptr && m_debugDialog->isVisible()) {
         m_debugDialog->refreshInfo();
     }
 }
@@ -701,13 +717,13 @@ void MainWindow::onPortalStateChanged(PortalManager::PortalState state, const QS
 void MainWindow::onShortcutsStateChanged(bool active, const QString& details) {
     Q_UNUSED(active);
     Q_UNUSED(details);
-    if (m_debugDialog && m_debugDialog->isVisible()) {
+    if (m_debugDialog != nullptr && m_debugDialog->isVisible()) {
         m_debugDialog->refreshInfo();
     }
 }
 
 void MainWindow::onShowDebugInfoClicked() {
-    if (!m_debugDialog) {
+    if (m_debugDialog == nullptr) {
         m_debugDialog = new DebugDialog(m_portalManager, m_clickController, this);
     }
     m_debugDialog->show();
@@ -719,9 +735,7 @@ void MainWindow::onRunStarted() {
     m_startButton->setEnabled(false);
     m_stopButton->setEnabled(true);
     m_startButton->update();
-    m_startButton->repaint();
     m_stopButton->update();
-    m_stopButton->repaint();
     m_trayController->setRunning(true);
     m_runStatusLabel->setText(QStringLiteral("Run: Starting..."));
     m_runStatusLabel->setStyleSheet(QStringLiteral("color: #2980b9; font-weight: bold;"));
@@ -731,9 +745,7 @@ void MainWindow::onRunFinished(ClickController::StopReason reason) {
     m_startButton->setEnabled(true);
     m_stopButton->setEnabled(false);
     m_startButton->update();
-    m_startButton->repaint();
     m_stopButton->update();
-    m_stopButton->repaint();
     m_trayController->setRunning(false);
 
     QString reasonStr;
@@ -770,10 +782,12 @@ void MainWindow::onCountdownTick(int remaining) {
 }
 
 void MainWindow::onAutoStopTick(int remaining) {
-    int h = remaining / 3600;
-    int m = (remaining % 3600) / 60;
-    int s = remaining % 60;
-    m_runStatusLabel->setText(QStringLiteral("Run: Running (Auto-stop in %1h %2m %3s)").arg(h).arg(m).arg(s));
+    const int hours = remaining / kSecondsPerHour;
+    const int minutes = (remaining % kSecondsPerHour) / kSecondsPerMinute;
+    const int seconds = remaining % kSecondsPerMinute;
+    m_runStatusLabel->setText(
+        QStringLiteral("Run: Running (Auto-stop in %1h %2m %3s)").arg(hours).arg(minutes).arg(seconds)
+    );
 }
 
 void MainWindow::onInjectionError(const QString& error) {
@@ -782,7 +796,7 @@ void MainWindow::onInjectionError(const QString& error) {
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (m_clickController->isRunning()) {
-        auto res = QMessageBox::question(
+        const auto res = QMessageBox::question(
             this,
             QStringLiteral("Autoclicker Running"),
             QStringLiteral("The autoclicker is currently running. Do you want to minimize it to the system tray?"),
@@ -793,7 +807,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
             hide();
             event->ignore();
             return;
-        } else if (res == QMessageBox::Cancel) {
+        }
+        if (res == QMessageBox::Cancel) {
             event->ignore();
             return;
         }

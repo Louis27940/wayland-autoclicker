@@ -5,7 +5,7 @@
 TrayController::TrayController(QObject* parent)
     : QObject(parent),
       m_trayIcon(new QSystemTrayIcon(this)),
-      m_menu(new QMenu()) {
+      m_menu(std::make_unique<QMenu>()) {
 
     m_toggleAction = m_menu->addAction(QStringLiteral("Show / Hide"), this, &TrayController::toggleWindowRequested);
     m_stopAction = m_menu->addAction(QStringLiteral("Stop"), this, &TrayController::stopRequested);
@@ -13,7 +13,7 @@ TrayController::TrayController(QObject* parent)
     m_menu->addSeparator();
     m_quitAction = m_menu->addAction(QStringLiteral("Quit"), this, &TrayController::quitRequested);
 
-    m_trayIcon->setContextMenu(m_menu);
+    m_trayIcon->setContextMenu(m_menu.get());
 
     connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
@@ -22,6 +22,12 @@ TrayController::TrayController(QObject* parent)
     });
 
     updateIcon();
+}
+
+TrayController::~TrayController() {
+    if (m_trayIcon != nullptr) {
+        m_trayIcon->setContextMenu(nullptr);
+    }
 }
 
 void TrayController::setRunning(bool running) {

@@ -5,29 +5,29 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <memory>
+#include <cstdint>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include "InputInjector.hpp"
 #include "TimingPolicy.hpp"
 
 class ClickController : public QObject {
     Q_OBJECT
+    Q_DISABLE_COPY_MOVE(ClickController)
 
 public:
-    enum class Mode {
+    enum class Mode : std::uint8_t {
         Click,
-        MicroMovement
+        MicroMovement,
     };
     Q_ENUM(Mode)
 
-    enum class StopReason {
+    enum class StopReason : std::uint8_t {
         Manual,
         AutoStopTimer,
         InjectionFailure,
         SessionClosed,
-        SignalTerminated
+        SignalTerminated,
     };
     Q_ENUM(StopReason)
 
@@ -35,22 +35,22 @@ public:
     ~ClickController() override;
 
     // Configuration methods (thread-safe atomics)
-    void setInterval(std::chrono::milliseconds interval);
-    void setJitter(std::chrono::milliseconds jitter);
-    void setMouseButton(uint32_t button);
-    void setMode(Mode mode);
-    void setAutoStopLimit(std::chrono::seconds limit);
-    void setStartCountdown(std::chrono::seconds countdown);
+    void setInterval(std::chrono::milliseconds interval) noexcept;
+    void setJitter(std::chrono::milliseconds jitter) noexcept;
+    void setMouseButton(uint32_t button) noexcept;
+    void setMode(Mode mode) noexcept;
+    void setAutoStopLimit(std::chrono::seconds limit) noexcept;
+    void setStartCountdown(std::chrono::seconds countdown) noexcept;
 
-    [[nodiscard]] std::chrono::milliseconds interval() const;
-    [[nodiscard]] std::chrono::milliseconds jitter() const;
-    [[nodiscard]] uint32_t mouseButton() const;
-    [[nodiscard]] Mode mode() const;
-    [[nodiscard]] std::chrono::seconds autoStopLimit() const;
-    [[nodiscard]] std::chrono::seconds startCountdown() const;
+    [[nodiscard]] std::chrono::milliseconds interval() const noexcept;
+    [[nodiscard]] std::chrono::milliseconds jitter() const noexcept;
+    [[nodiscard]] uint32_t mouseButton() const noexcept;
+    [[nodiscard]] Mode mode() const noexcept;
+    [[nodiscard]] std::chrono::seconds autoStopLimit() const noexcept;
+    [[nodiscard]] std::chrono::seconds startCountdown() const noexcept;
 
-    [[nodiscard]] bool isRunning() const;
-    [[nodiscard]] uint64_t actionCount() const;
+    [[nodiscard]] bool isRunning() const noexcept;
+    [[nodiscard]] uint64_t actionCount() const noexcept;
 
 public slots:
     void start();
@@ -64,7 +64,27 @@ signals:
     void injectionErrorOccurred(const QString& errorMessage);
 
 private:
-    void workerLoop(std::stop_token stopToken);
+    class ButtonPressGuard;
+    class MotionCompensationGuard;
+
+    void workerLoop(const std::stop_token& stopToken);
+    [[nodiscard]] bool runCountdown(const std::stop_token& stopToken);
+    void waitInterruptible(const std::stop_token& stopToken, std::chrono::milliseconds duration);
+    void waitUntilInterruptible(
+        const std::stop_token& stopToken,
+        std::chrono::steady_clock::time_point deadline
+    );
+    [[nodiscard]] bool recordInjectionFailure();
+    [[nodiscard]] bool executeClickStep(
+        const std::stop_token& stopToken,
+        uint32_t button,
+        std::chrono::milliseconds currentInterval,
+        ButtonPressGuard& pressGuard
+    );
+    [[nodiscard]] bool executeMicroMovementStep(
+        const std::stop_token& stopToken,
+        MotionCompensationGuard& motionGuard
+    );
 
     InputInjector* m_injector{nullptr};
     std::jthread m_workerThread;
@@ -80,7 +100,6 @@ private:
 
     std::atomic<bool> m_running{false};
     std::atomic<uint64_t> m_actionCount{0};
-    std::atomic<StopReason> m_lastStopReason{StopReason::Manual};
     int m_consecutiveFailures{0};
-    static constexpr int ConsecutiveFailureThreshold = 3;
+    static constexpr int kConsecutiveFailureThreshold = 3;
 };

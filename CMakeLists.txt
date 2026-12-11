@@ -54,7 +54,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
     )
 
     target_compile_options(wayland-autoclicker PRIVATE
-        -Wall -Wextra
+        -Wall -Wextra -Wpedantic
         -fstack-protector-strong
         $<$<NOT:$<CONFIG:Debug>>:-O2 -D_FORTIFY_SOURCE=2>
         -Wformat -Wformat-security

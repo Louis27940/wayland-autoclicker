@@ -1,8 +1,20 @@
 #include "Settings.hpp"
+#include "TimingPolicy.hpp"
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QDir>
+#include <algorithm>
+#include <limits>
 #include <linux/input-event-codes.h>
+
+namespace {
+constexpr int kModeClick = 0;
+constexpr int kModeMicroMovement = 1;
+
+[[nodiscard]] int clampToNonNegativeInt(int64_t value) noexcept {
+    return static_cast<int>(std::clamp<int64_t>(value, 0, std::numeric_limits<int>::max()));
+}
+} // namespace
 
 Settings::Settings(QObject* parent)
     : QObject(parent),
@@ -11,21 +23,27 @@ Settings::Settings(QObject* parent)
 }
 
 std::chrono::milliseconds Settings::interval() const {
-    const int val = m_settings.value(QStringLiteral("preferences/interval_ms"), 1000).toInt();
+    const int val = m_settings.value(
+        QStringLiteral("preferences/interval_ms"),
+        static_cast<int>(TimingPolicy::DefaultInterval.count())
+    ).toInt();
     return std::chrono::milliseconds{val};
 }
 
 void Settings::setInterval(std::chrono::milliseconds interval) {
-    m_settings.setValue(QStringLiteral("preferences/interval_ms"), static_cast<int>(interval.count()));
+    m_settings.setValue(QStringLiteral("preferences/interval_ms"), clampToNonNegativeInt(interval.count()));
 }
 
 std::chrono::milliseconds Settings::jitter() const {
-    const int val = m_settings.value(QStringLiteral("preferences/jitter_ms"), 80).toInt();
+    const int val = m_settings.value(
+        QStringLiteral("preferences/jitter_ms"),
+        static_cast<int>(TimingPolicy::DefaultJitter.count())
+    ).toInt();
     return std::chrono::milliseconds{val};
 }
 
 void Settings::setJitter(std::chrono::milliseconds jitter) {
-    m_settings.setValue(QStringLiteral("preferences/jitter_ms"), static_cast<int>(jitter.count()));
+    m_settings.setValue(QStringLiteral("preferences/jitter_ms"), clampToNonNegativeInt(jitter.count()));
 }
 
 uint32_t Settings::mouseButton() const {
@@ -38,30 +56,39 @@ void Settings::setMouseButton(uint32_t button) {
 }
 
 ClickController::Mode Settings::mode() const {
-    const int val = m_settings.value(QStringLiteral("preferences/mode"), 0).toInt();
-    return (val == 1) ? ClickController::Mode::MicroMovement : ClickController::Mode::Click;
+    const int val = m_settings.value(QStringLiteral("preferences/mode"), kModeClick).toInt();
+    return (val == kModeMicroMovement) ? ClickController::Mode::MicroMovement : ClickController::Mode::Click;
 }
 
 void Settings::setMode(ClickController::Mode mode) {
-    m_settings.setValue(QStringLiteral("preferences/mode"), (mode == ClickController::Mode::MicroMovement) ? 1 : 0);
+    m_settings.setValue(
+        QStringLiteral("preferences/mode"),
+        (mode == ClickController::Mode::MicroMovement) ? kModeMicroMovement : kModeClick
+    );
 }
 
 std::chrono::seconds Settings::autoStopLimit() const {
-    const int val = m_settings.value(QStringLiteral("preferences/auto_stop_sec"), 0).toInt();
+    const int val = m_settings.value(
+        QStringLiteral("preferences/auto_stop_sec"),
+        static_cast<int>(TimingPolicy::DefaultAutoStop.count())
+    ).toInt();
     return std::chrono::seconds{val};
 }
 
 void Settings::setAutoStopLimit(std::chrono::seconds limit) {
-    m_settings.setValue(QStringLiteral("preferences/auto_stop_sec"), static_cast<int>(limit.count()));
+    m_settings.setValue(QStringLiteral("preferences/auto_stop_sec"), clampToNonNegativeInt(limit.count()));
 }
 
 std::chrono::seconds Settings::startCountdown() const {
-    const int val = m_settings.value(QStringLiteral("preferences/countdown_sec"), 3).toInt();
+    const int val = m_settings.value(
+        QStringLiteral("preferences/countdown_sec"),
+        static_cast<int>(TimingPolicy::DefaultCountdown.count())
+    ).toInt();
     return std::chrono::seconds{val};
 }
 
 void Settings::setStartCountdown(std::chrono::seconds countdown) {
-    m_settings.setValue(QStringLiteral("preferences/countdown_sec"), static_cast<int>(countdown.count()));
+    m_settings.setValue(QStringLiteral("preferences/countdown_sec"), clampToNonNegativeInt(countdown.count()));
 }
 
 bool Settings::minimizeToTrayOnStart() const {
@@ -109,8 +136,8 @@ void Settings::ensureSecureFilePermissions() {
         if (file.exists()) {
             file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
         }
-        QFileInfo info(fileName);
-        QDir dir = info.dir();
+        const QFileInfo info(fileName);
+        const QDir dir = info.dir();
         if (dir.exists()) {
             QFile dirFile(dir.absolutePath());
             dirFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
