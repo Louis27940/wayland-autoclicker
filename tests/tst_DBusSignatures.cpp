@@ -101,11 +101,30 @@ void tst_DBusSignatures::testBindShortcutsSignature() {
 }
 
 void tst_DBusSignatures::testFormatTriggerForXdg() {
+    QCOMPARE(PortalManager::formatTriggerForXdg(QString{}), QStringLiteral("F6"));
     QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("F6")), QStringLiteral("F6"));
     QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("F7")), QStringLiteral("F7"));
     QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+F6")), QStringLiteral("CTRL+F6"));
     QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Meta+F7")), QStringLiteral("LOGO+F7"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Shift+F8")), QStringLiteral("SHIFT+F8"));
     QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Alt+S")), QStringLiteral("CTRL+ALT+s"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Alt+Shift+Meta+A")), QStringLiteral("CTRL+ALT+SHIFT+LOGO+a"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+0")), QStringLiteral("CTRL+0"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Alt+9")), QStringLiteral("ALT+9"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Space")), QStringLiteral("CTRL+space"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Alt+Tab")), QStringLiteral("ALT+Tab"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Return")), QStringLiteral("CTRL+Return"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Esc")), QStringLiteral("CTRL+Escape"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Backspace")), QStringLiteral("CTRL+BackSpace"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Del")), QStringLiteral("CTRL+Delete"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Ins")), QStringLiteral("CTRL+Insert"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+Home")), QStringLiteral("CTRL+Home"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+End")), QStringLiteral("CTRL+End"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+PgUp")), QStringLiteral("CTRL+Page_Up"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Ctrl+PgDown")), QStringLiteral("CTRL+Page_Down"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Pause")), QStringLiteral("Pause"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("Print")), QStringLiteral("Print"));
+    QCOMPARE(PortalManager::formatTriggerForXdg(QStringLiteral("NotAValidKeySequence")), QStringLiteral("NotAValidKeySequence"));
 }
 
 void tst_DBusSignatures::testGenerateTokenSecurity() {

@@ -17,9 +17,12 @@ private slots:
 };
 
 void tst_TimingPolicy::testIntervalClamp() {
+    QCOMPARE(TimingPolicy::clampInterval(-500ms), 200ms);
+    QCOMPARE(TimingPolicy::clampInterval(0ms), 200ms);
     QCOMPARE(TimingPolicy::clampInterval(50ms), 200ms);
     QCOMPARE(TimingPolicy::clampInterval(200ms), 200ms);
     QCOMPARE(TimingPolicy::clampInterval(1000ms), 1000ms);
+    QCOMPARE(TimingPolicy::clampInterval(600000ms), 600000ms);
     QCOMPARE(TimingPolicy::clampInterval(700000ms), 600000ms);
 }
 
@@ -28,8 +31,11 @@ void tst_TimingPolicy::testJitterClamp() {
     QCOMPARE(TimingPolicy::clampJitter(80ms, 1000ms), 80ms);
     QCOMPARE(TimingPolicy::clampJitter(600ms, 1000ms), 500ms);
     QCOMPARE(TimingPolicy::clampJitter(-10ms, 1000ms), 0ms);
-    // 50% of 200ms is 100ms
+    // 50% of 200ms is 100ms (even if raw interval is below MinInterval)
     QCOMPARE(TimingPolicy::clampJitter(150ms, 200ms), 100ms);
+    QCOMPARE(TimingPolicy::clampJitter(150ms, 50ms), 100ms);
+    // 50% of MaxInterval (600000ms) is 300000ms
+    QCOMPARE(TimingPolicy::clampJitter(400000ms, 900000ms), 300000ms);
 }
 
 void tst_TimingPolicy::testPressDurationBounds() {
@@ -48,6 +54,13 @@ void tst_TimingPolicy::testPressDurationBounds() {
     QVERIFY(min50 <= max50);
     QCOMPARE(max50, 17ms);
     QCOMPARE(min50, 17ms);
+    QCOMPARE(TimingPolicy::randomPressDuration(50ms), 17ms);
+
+    // Zero interval edge case
+    auto [min0, max0] = TimingPolicy::calculatePressDurationBounds(0ms);
+    QCOMPARE(min0, 0ms);
+    QCOMPARE(max0, 0ms);
+    QCOMPARE(TimingPolicy::randomPressDuration(0ms), 0ms);
 
     // Generate multiple random press durations and verify they fall within bounds
     for (int i = 0; i < 100; ++i) {
@@ -69,6 +82,10 @@ void tst_TimingPolicy::testDeadlineNoDrift() {
     auto d2 = policy.nextNominalDeadline();
     QCOMPARE(std::chrono::duration_cast<std::chrono::milliseconds>(d2 - start).count(), 2000);
 
+    // Zero and negative jitter leave nominal untouched
+    QCOMPARE(policy.applyJitter(d1, 0ms), d1);
+    QCOMPARE(policy.applyJitter(d1, -20ms), d1);
+
     // Jitter applies non-cumulatively
     auto j1 = policy.applyJitter(d1, 50ms);
     QVERIFY(j1 >= d1 - 50ms && j1 <= d1 + 50ms);
@@ -77,8 +94,9 @@ void tst_TimingPolicy::testDeadlineNoDrift() {
 void tst_TimingPolicy::testAutoStopSemantic() {
     auto start = std::chrono::steady_clock::now();
     
-    // 0 = disabled (unlimited)
+    // 0 or negative = disabled (unlimited)
     QVERIFY(!TimingPolicy::isAutoStopExceeded(start, start + 10h, 0s));
+    QVERIFY(!TimingPolicy::isAutoStopExceeded(start, start + 10h, -5s));
 
     // Limit of 10s
     QVERIFY(!TimingPolicy::isAutoStopExceeded(start, start + 5s, 10s));
@@ -105,6 +123,13 @@ void tst_TimingPolicy::testCatchUpPrevention() {
     
     // Next execution must be strictly in the future or now, not queued catch-up
     QVERIFY(next >= nowLagged);
+
+    // Even with maximum jitter applied repeatedly, execution time must never be in the past
+    for (int i = 0; i < 50; ++i) {
+        const auto sampleNow = start + std::chrono::milliseconds(5200 + i * 200);
+        const auto execTime = policy.computeNextExecution(sampleNow, 200ms, 100ms);
+        QVERIFY(execTime >= sampleNow);
+    }
 }
 
 QTEST_MAIN(tst_TimingPolicy)

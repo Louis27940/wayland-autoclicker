@@ -90,7 +90,7 @@ void ClickController::start() {
 }
 
 void ClickController::stop(StopReason reason) {
-    if (!m_running.exchange(false, std::memory_order_relaxed)) {
+    if (!m_running.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -280,15 +280,13 @@ void ClickController::workerLoop(std::stop_token stopToken) {
         });
     }
 
-    m_running.store(false, std::memory_order_relaxed);
-
-    if (stopToken.stop_requested()) {
-        stopReason = m_lastStopReason.load(std::memory_order_relaxed);
+    // Atomically claim runFinished emission so either stop() or workerLoop()
+    // emits it exactly once, never twice and never racing with a new start().
+    if (m_running.exchange(false, std::memory_order_acq_rel)) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, stopReason] { emit runFinished(stopReason); },
+            Qt::QueuedConnection
+        );
     }
-
-    QMetaObject::invokeMethod(
-        this,
-        [this, stopReason] { emit runFinished(stopReason); },
-        Qt::QueuedConnection
-    );
 }
