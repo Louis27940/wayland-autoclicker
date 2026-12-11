@@ -40,6 +40,7 @@ private slots:
     void onOptionChanged();
     void onStartClicked();
     void onStopClicked();
+    void onAuthorizeWaylandClicked();
     void onApplyShortcutsClicked();
     void onToggleShortcutChanged(const QKeySequence& seq);
     void onStopShortcutChanged(const QKeySequence& seq);
@@ -61,6 +62,7 @@ private:
     void loadSettings();
     void saveSettings();
     void updateJitterMax();
+    void updatePortalStatusUi(PortalManager::PortalState state, const QString& message);
     std::chrono::milliseconds calculateTotalInterval() const;
     void setSpinBoxesFromInterval(std::chrono::milliseconds interval);
 
@@ -103,6 +105,8 @@ private:
 
     // UI Widgets - Status Footer
     QLabel* m_runStatusLabel{nullptr};
+    QLabel* m_portalStatusLabel{nullptr};
+    QPushButton* m_authorizeButton{nullptr};
     QPushButton* m_debugInfoButton{nullptr};
     DebugDialog* m_debugDialog{nullptr};
 };

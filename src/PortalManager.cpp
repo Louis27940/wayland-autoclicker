@@ -1,11 +1,61 @@
 #include "PortalManager.hpp"
 #include <QCoreApplication>
+#include <QDBusPendingReply>
 #include <QDBusReply>
 #include <QDebug>
 #include <QKeySequence>
 #include <QKeyCombination>
 #include <QProcess>
 #include <QRandomGenerator>
+
+namespace {
+constexpr const char* kPortalPath = "/org/freedesktop/portal/desktop";
+constexpr const char* kRemoteDesktopIface = "org.freedesktop.portal.RemoteDesktop";
+constexpr const char* kGlobalShortcutsIface = "org.freedesktop.portal.GlobalShortcuts";
+constexpr const char* kRequestIface = "org.freedesktop.portal.Request";
+constexpr const char* kSessionIface = "org.freedesktop.portal.Session";
+
+void sendCloseCall(
+    const QString& portalService,
+    const QString& objectPath,
+    const char* interfaceName,
+    bool synchronous
+) {
+    if (objectPath.isEmpty()) {
+        return;
+    }
+    QDBusMessage closeMsg = QDBusMessage::createMethodCall(
+        portalService,
+        objectPath,
+        QString::fromLatin1(interfaceName),
+        QStringLiteral("Close")
+    );
+    if (synchronous) {
+        QDBusConnection::sessionBus().call(closeMsg, QDBus::NoBlock);
+    } else {
+        QDBusConnection::sessionBus().send(closeMsg);
+    }
+}
+
+bool setPortalSignalConnected(
+    bool connectSignal,
+    const QString& portalService,
+    const QString& path,
+    const char* interfaceName,
+    const QString& signalName,
+    QObject* receiver,
+    const char* slot
+) {
+    if (path.isEmpty()) {
+        return false;
+    }
+    auto bus = QDBusConnection::sessionBus();
+    if (connectSignal) {
+        return bus.connect(portalService, path, QString::fromLatin1(interfaceName), signalName, receiver, slot);
+    }
+    return bus.disconnect(portalService, path, QString::fromLatin1(interfaceName), signalName, receiver, slot);
+}
+} // namespace
 
 QDBusArgument &operator<<(QDBusArgument &argument, const PortalShortcut &shortcut) {
     argument.beginStructure();
@@ -22,9 +72,17 @@ const QDBusArgument &operator>>(const QDBusArgument &argument, PortalShortcut &s
 }
 
 PortalManager::PortalManager(QObject* parent)
-    : QObject(parent) {
+    : QObject(parent),
+      m_rdTimeoutTimer(new QTimer(this)),
+      m_scTimeoutTimer(new QTimer(this)) {
     qDBusRegisterMetaType<PortalShortcut>();
     qDBusRegisterMetaType<QList<PortalShortcut>>();
+
+    m_rdTimeoutTimer->setSingleShot(true);
+    connect(m_rdTimeoutTimer, &QTimer::timeout, this, &PortalManager::onRdRequestTimeout);
+
+    m_scTimeoutTimer->setSingleShot(true);
+    connect(m_scTimeoutTimer, &QTimer::timeout, this, &PortalManager::onScRequestTimeout);
 }
 
 PortalManager::~PortalManager() {
@@ -39,17 +97,22 @@ PortalManager::PortalState PortalManager::state() const {
 QString PortalManager::stateString() const {
     std::lock_guard<std::mutex> lock(m_sessionMutex);
     switch (m_state) {
-        case PortalState::Uninitialized: return QStringLiteral("Non initialisé");
-        case PortalState::CreatingSession: return QStringLiteral("Création de session...");
-        case PortalState::SelectingDevices: return QStringLiteral("Sélection des périphériques...");
-        case PortalState::Starting: return QStringLiteral("Démarrage de session...");
+        case PortalState::Uninitialized: return QStringLiteral("Not initialized");
+        case PortalState::CreatingSession: return QStringLiteral("Creating session...");
+        case PortalState::SelectingDevices: return QStringLiteral("Selecting devices...");
+        case PortalState::Starting: return QStringLiteral("Starting session...");
         case PortalState::Active: return QStringLiteral("Session active");
-        case PortalState::Refused: return QStringLiteral("Autorisation refusée");
-        case PortalState::Cancelled: return QStringLiteral("Annulé par l'utilisateur");
-        case PortalState::Closed: return QStringLiteral("Session fermée");
-        case PortalState::Error: return QStringLiteral("Erreur de portail");
+        case PortalState::Refused: return QStringLiteral("Authorization refused");
+        case PortalState::Cancelled: return QStringLiteral("Cancelled by user");
+        case PortalState::Closed: return QStringLiteral("Session closed");
+        case PortalState::Error: return QStringLiteral("Portal error");
     }
-    return QStringLiteral("Inconnu");
+    return QStringLiteral("Unknown");
+}
+
+QString PortalManager::lastStatusMessage() const {
+    std::lock_guard<std::mutex> lock(m_sessionMutex);
+    return m_lastStatusMessage;
 }
 
 bool PortalManager::hasActiveSession() const {
@@ -97,6 +160,18 @@ QString PortalManager::requestedStopTrigger() const {
     return m_requestedStopTrigger;
 }
 
+void PortalManager::setRequestTimeoutsForTesting(int nonInteractiveMs, int interactiveMs) {
+    m_nonInteractiveTimeoutMs = std::max(1, nonInteractiveMs);
+    m_interactiveTimeoutMs = std::max(1, interactiveMs);
+}
+
+void PortalManager::setPortalServiceForTesting(const QString& serviceName) {
+    std::lock_guard<std::mutex> lock(m_sessionMutex);
+    m_portalService = serviceName.isEmpty()
+        ? QStringLiteral("org.freedesktop.portal.Desktop")
+        : serviceName;
+}
+
 QString PortalManager::generateToken(const QString& prefix) {
     const quint64 randVal = QRandomGenerator::securelySeeded().generate64();
     return QStringLiteral("%1_%2").arg(prefix, QString::number(randVal, 16));
@@ -111,78 +186,230 @@ QString PortalManager::expectedRequestPath(const QString& token) const {
     return QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, token);
 }
 
-void PortalManager::initRemoteDesktopSession(const QString& savedRestoreToken) {
-    m_lastRestoreToken = savedRestoreToken;
-
+void PortalManager::setRdStateAndEmit(PortalState newState, const QString& message) {
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_state = PortalState::CreatingSession;
+        m_state = newState;
+        m_lastStatusMessage = message;
     }
-    emit stateChanged(PortalState::CreatingSession, QStringLiteral("Connexion au portail RemoteDesktop..."));
+    emit stateChanged(newState, message);
+}
 
-    m_currentRdRequestToken = generateToken(QStringLiteral("u_rd_cs"));
+void PortalManager::subscribeRdRequest(const QString& tokenPrefix) {
+    cleanupPendingRdRequest(false);
+
+    m_currentRdRequestToken = generateToken(tokenPrefix);
     m_currentRdRequestPath = expectedRequestPath(m_currentRdRequestToken);
 
     // Subscribe to Request.Response BEFORE sending method call to avoid race condition
-    QDBusConnection::sessionBus().connect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
+    setPortalSignalConnected(
+        true,
+        m_portalService,
         m_currentRdRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
+        kRequestIface,
         QStringLiteral("Response"),
         this,
         SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
     );
+}
+
+void PortalManager::cleanupPendingRdRequest(bool closeOnPortal) {
+    if (m_rdTimeoutTimer) {
+        m_rdTimeoutTimer->stop();
+    }
+    if (!m_currentRdRequestPath.isEmpty()) {
+        setPortalSignalConnected(
+            false,
+            m_portalService,
+            m_currentRdRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
+        );
+        if (closeOnPortal) {
+            sendCloseCall(m_portalService, m_currentRdRequestPath, kRequestIface, false);
+        }
+        m_currentRdRequestPath.clear();
+    }
+    m_currentRdRequestToken.clear();
+}
+
+void PortalManager::cleanupRdSession(bool closeOnPortal, bool synchronous) {
+    QString sessionPath;
+    QString signalPath;
+    QString service;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        sessionPath = m_remoteDesktopSessionPath.path();
+        signalPath = m_connectedRdSessionSignalPath.path();
+        service = m_portalService;
+        m_remoteDesktopSessionPath = QDBusObjectPath{};
+        m_connectedRdSessionSignalPath = QDBusObjectPath{};
+    }
+
+    setPortalSignalConnected(
+        false,
+        service,
+        signalPath,
+        kSessionIface,
+        QStringLiteral("Closed"),
+        this,
+        SLOT(handleRemoteDesktopSessionClosed())
+    );
+
+    if (closeOnPortal && !sessionPath.isEmpty()) {
+        sendCloseCall(service, sessionPath, kSessionIface, synchronous);
+    }
+}
+
+void PortalManager::handleRdCallFinished(
+    QDBusPendingCallWatcher* watcher,
+    const QString& expectedPath,
+    quint64 generation
+) {
+    watcher->deleteLater();
+
+    if (generation != m_rdGeneration || m_currentRdRequestPath != expectedPath) {
+        return;
+    }
+
+    QDBusPendingReply<QDBusObjectPath> reply(*watcher);
+    if (reply.isError()) {
+        const QString errMsg = reply.error().message();
+        cleanupPendingRdRequest(false);
+        cleanupRdSession(true);
+        setRdStateAndEmit(
+            PortalState::Error,
+            QStringLiteral("RemoteDesktop portal unavailable: %1").arg(errMsg)
+        );
+        return;
+    }
+
+    const QString actualPath = reply.value().path();
+    if (!actualPath.isEmpty() && actualPath != m_currentRdRequestPath) {
+        setPortalSignalConnected(
+            false,
+            m_portalService,
+            m_currentRdRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
+        );
+        m_currentRdRequestPath = actualPath;
+        setPortalSignalConnected(
+            true,
+            m_portalService,
+            m_currentRdRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
+        );
+    }
+}
+
+void PortalManager::onRdRequestTimeout() {
+    PortalState timedOutState;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        timedOutState = m_state;
+    }
+
+    if (timedOutState != PortalState::CreatingSession &&
+        timedOutState != PortalState::SelectingDevices &&
+        timedOutState != PortalState::Starting) {
+        return;
+    }
+
+    ++m_rdGeneration;
+    cleanupPendingRdRequest(true);
+    cleanupRdSession(true);
+
+    if (timedOutState == PortalState::Starting) {
+        setRdStateAndEmit(
+            PortalState::Error,
+            QStringLiteral("Timed out: the Wayland portal did not show the authorization dialog (check xdg-desktop-portal-kde).")
+        );
+    } else {
+        setRdStateAndEmit(
+            PortalState::Error,
+            QStringLiteral("Timed out while communicating with the Wayland portal.")
+        );
+    }
+}
+
+void PortalManager::initRemoteDesktopSession(const QString& savedRestoreToken) {
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        m_lastRestoreToken = savedRestoreToken;
+        m_retryWithoutToken = false;
+    }
+    startRemoteDesktopSessionInternal();
+}
+
+void PortalManager::retryRemoteDesktopSession() {
+    QString token;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        token = m_lastRestoreToken;
+    }
+    initRemoteDesktopSession(token);
+}
+
+void PortalManager::startRemoteDesktopSessionInternal() {
+    ++m_rdGeneration;
+    cleanupPendingRdRequest(true);
+    cleanupRdSession(true);
+
+    setRdStateAndEmit(PortalState::CreatingSession, QStringLiteral("Connecting to RemoteDesktop portal..."));
+
+    subscribeRdRequest(QStringLiteral("u_rd_cs"));
 
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), m_currentRdRequestToken);
     options.insert(QStringLiteral("session_handle_token"), generateToken(QStringLiteral("s_rd")));
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.RemoteDesktop"),
+        m_portalService,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kRemoteDesktopIface),
         QStringLiteral("CreateSession")
     );
     msg << options;
 
-    QDBusMessage reply = QDBusConnection::sessionBus().call(msg);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
-        {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Error;
-        }
-        emit stateChanged(PortalState::Error, reply.errorMessage());
-    }
+    const quint64 gen = m_rdGeneration;
+    const QString expectedPath = m_currentRdRequestPath;
+    m_rdTimeoutTimer->start(m_nonInteractiveTimeoutMs);
+
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, expectedPath, gen] {
+        handleRdCallFinished(watcher, expectedPath, gen);
+    });
 }
 
 void PortalManager::requestSelectDevices() {
-    {
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_state = PortalState::SelectingDevices;
-    }
-    emit stateChanged(PortalState::SelectingDevices, QStringLiteral("Sélection du pointeur..."));
+    setRdStateAndEmit(PortalState::SelectingDevices, QStringLiteral("Selecting pointer device..."));
 
-    m_currentRdRequestToken = generateToken(QStringLiteral("u_rd_sd"));
-    m_currentRdRequestPath = expectedRequestPath(m_currentRdRequestToken);
-
-    QDBusConnection::sessionBus().connect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        m_currentRdRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
-        QStringLiteral("Response"),
-        this,
-        SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
-    );
+    subscribeRdRequest(QStringLiteral("u_rd_sd"));
 
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), m_currentRdRequestToken);
     options.insert(QStringLiteral("types"), 2u);        // Pointer only
     options.insert(QStringLiteral("persist_mode"), 2u); // Persistent permissions
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        if (!m_retryWithoutToken && !m_lastRestoreToken.isEmpty()) {
+            options.insert(QStringLiteral("restore_token"), m_lastRestoreToken);
+        }
+    }
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.RemoteDesktop"),
+        m_portalService,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kRemoteDesktopIface),
         QStringLiteral("SelectDevices")
     );
 
@@ -194,45 +421,29 @@ void PortalManager::requestSelectDevices() {
 
     msg << QVariant::fromValue(sessionPath) << options;
 
-    QDBusMessage reply = QDBusConnection::sessionBus().call(msg);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
-        {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Error;
-        }
-        emit stateChanged(PortalState::Error, reply.errorMessage());
-    }
+    const quint64 gen = m_rdGeneration;
+    const QString expectedPath = m_currentRdRequestPath;
+    m_rdTimeoutTimer->start(m_nonInteractiveTimeoutMs);
+
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, expectedPath, gen] {
+        handleRdCallFinished(watcher, expectedPath, gen);
+    });
 }
 
 void PortalManager::requestStartRemoteDesktop() {
-    {
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_state = PortalState::Starting;
-    }
-    emit stateChanged(PortalState::Starting, QStringLiteral("Démarrage de la session..."));
+    setRdStateAndEmit(PortalState::Starting, QStringLiteral("Waiting for Wayland authorization..."));
 
-    m_currentRdRequestToken = generateToken(QStringLiteral("u_rd_st"));
-    m_currentRdRequestPath = expectedRequestPath(m_currentRdRequestToken);
-
-    QDBusConnection::sessionBus().connect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        m_currentRdRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
-        QStringLiteral("Response"),
-        this,
-        SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
-    );
+    subscribeRdRequest(QStringLiteral("u_rd_st"));
 
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), m_currentRdRequestToken);
-    if (!m_retryWithoutToken && !m_lastRestoreToken.isEmpty()) {
-        options.insert(QStringLiteral("restore_token"), m_lastRestoreToken);
-    }
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.RemoteDesktop"),
+        m_portalService,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kRemoteDesktopIface),
         QStringLiteral("Start")
     );
 
@@ -246,47 +457,44 @@ void PortalManager::requestStartRemoteDesktop() {
         << QStringLiteral("") // Parent window id
         << options;
 
-    QDBusMessage reply = QDBusConnection::sessionBus().call(msg);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
-        {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Error;
-        }
-        emit stateChanged(PortalState::Error, reply.errorMessage());
-    }
+    const quint64 gen = m_rdGeneration;
+    const QString expectedPath = m_currentRdRequestPath;
+    m_rdTimeoutTimer->start(m_interactiveTimeoutMs);
+
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, expectedPath, gen] {
+        handleRdCallFinished(watcher, expectedPath, gen);
+    });
 }
 
 void PortalManager::handleRemoteDesktopResponse(uint responseCode, const QVariantMap& results) {
-    // Disconnect listener for this request
-    QDBusConnection::sessionBus().disconnect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        m_currentRdRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
-        QStringLiteral("Response"),
-        this,
-        SLOT(handleRemoteDesktopResponse(uint, QVariantMap))
-    );
+    cleanupPendingRdRequest(false);
 
     if (responseCode == 1) { // User Cancelled
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_state = PortalState::Cancelled;
-        emit stateChanged(PortalState::Cancelled, QStringLiteral("Autorisation annulée par l'utilisateur"));
+        cleanupRdSession(true);
+        setRdStateAndEmit(PortalState::Cancelled, QStringLiteral("Authorization cancelled by user"));
         return;
     }
 
     if (responseCode != 0) { // Failure or Token Expired
-        if (!m_retryWithoutToken && !m_lastRestoreToken.isEmpty()) {
-            // Restore token was rejected. Restart fresh authorization once
-            m_retryWithoutToken = true;
-            m_lastRestoreToken.clear();
+        bool shouldRetryWithoutToken = false;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            if (!m_retryWithoutToken && !m_lastRestoreToken.isEmpty()) {
+                m_retryWithoutToken = true;
+                m_lastRestoreToken.clear();
+                shouldRetryWithoutToken = true;
+            }
+        }
+        if (shouldRetryWithoutToken) {
             emit restoreTokenUpdated(QString{});
-            initRemoteDesktopSession();
+            startRemoteDesktopSessionInternal();
             return;
         }
 
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_state = PortalState::Refused;
-        emit stateChanged(PortalState::Refused, QStringLiteral("Autorisation refusée"));
+        cleanupRdSession(true);
+        setRdStateAndEmit(PortalState::Refused, QStringLiteral("Authorization refused or failed"));
         return;
     }
 
@@ -297,18 +505,21 @@ void PortalManager::handleRemoteDesktopResponse(uint responseCode, const QVarian
     }
 
     if (currentState == PortalState::CreatingSession) {
-        if (results.contains(QStringLiteral("session_handle"))) {
-            QString pathStr = results.value(QStringLiteral("session_handle")).toString();
+        const QString pathStr = results.value(QStringLiteral("session_handle")).toString();
+        if (!pathStr.isEmpty() && pathStr.startsWith(QLatin1Char('/'))) {
+            const QDBusObjectPath pathObj(pathStr);
             {
                 std::lock_guard<std::mutex> lock(m_sessionMutex);
-                m_remoteDesktopSessionPath = QDBusObjectPath(pathStr);
+                m_remoteDesktopSessionPath = pathObj;
+                m_connectedRdSessionSignalPath = pathObj;
             }
 
             // Listen for Session.Closed signal on this session
-            QDBusConnection::sessionBus().connect(
-                QStringLiteral("org.freedesktop.portal.Desktop"),
+            setPortalSignalConnected(
+                true,
+                m_portalService,
                 pathStr,
-                QStringLiteral("org.freedesktop.portal.Session"),
+                kSessionIface,
                 QStringLiteral("Closed"),
                 this,
                 SLOT(handleRemoteDesktopSessionClosed())
@@ -316,79 +527,213 @@ void PortalManager::handleRemoteDesktopResponse(uint responseCode, const QVarian
 
             requestSelectDevices();
         } else {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Error;
-            emit stateChanged(PortalState::Error, QStringLiteral("Session handle manquant"));
+            cleanupRdSession(true);
+            setRdStateAndEmit(PortalState::Error, QStringLiteral("Missing session handle"));
         }
     } else if (currentState == PortalState::SelectingDevices) {
         requestStartRemoteDesktop();
     } else if (currentState == PortalState::Starting) {
         // Validate granted devices
-        uint devicesGranted = results.value(QStringLiteral("devices")).toUInt();
+        const uint devicesGranted = results.value(QStringLiteral("devices")).toUInt();
         if ((devicesGranted & 2u) == 0) {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Refused;
-            emit stateChanged(PortalState::Refused, QStringLiteral("Permission pointeur non accordée"));
+            cleanupRdSession(true);
+            setRdStateAndEmit(PortalState::Refused, QStringLiteral("Pointer permission not granted"));
             return;
         }
 
-        // Single-use restore_token: rewrite immediately!
+        // Single-use restore_token: rewrite immediately, or clear if portal did not reissue one
         if (results.contains(QStringLiteral("restore_token"))) {
-            QString newToken = results.value(QStringLiteral("restore_token")).toString();
-            m_lastRestoreToken = newToken;
+            const QString newToken = results.value(QStringLiteral("restore_token")).toString();
+            {
+                std::lock_guard<std::mutex> lock(m_sessionMutex);
+                m_lastRestoreToken = newToken;
+            }
             emit restoreTokenUpdated(newToken);
+        } else {
+            bool hadToken = false;
+            {
+                std::lock_guard<std::mutex> lock(m_sessionMutex);
+                if (!m_lastRestoreToken.isEmpty()) {
+                    m_lastRestoreToken.clear();
+                    hadToken = true;
+                }
+            }
+            if (hadToken) {
+                emit restoreTokenUpdated(QString{});
+            }
         }
 
-        {
-            std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_state = PortalState::Active;
-        }
-        emit stateChanged(PortalState::Active, QStringLiteral("Session active et prête"));
+        setRdStateAndEmit(PortalState::Active, QStringLiteral("Session active and ready"));
     }
 }
 
 void PortalManager::handleRemoteDesktopSessionClosed() {
+    ++m_rdGeneration;
+    cleanupPendingRdRequest(false);
+    cleanupRdSession(false);
+
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
         m_state = PortalState::Closed;
-        m_remoteDesktopSessionPath = QDBusObjectPath{};
+        m_lastStatusMessage = QStringLiteral("Session closed by Wayland compositor");
     }
     emit sessionClosed();
-    emit stateChanged(PortalState::Closed, QStringLiteral("Session fermée par le compositeur Wayland"));
+    emit stateChanged(PortalState::Closed, QStringLiteral("Session closed by Wayland compositor"));
 }
 
-void PortalManager::initGlobalShortcuts(const QString& toggleTrigger, const QString& stopTrigger) {
-    if (!toggleTrigger.isEmpty()) m_requestedToggleTrigger = toggleTrigger;
-    if (!stopTrigger.isEmpty()) m_requestedStopTrigger = stopTrigger;
+void PortalManager::subscribeScRequest(const QString& tokenPrefix) {
+    cleanupPendingScRequest(false);
 
-    m_currentScRequestToken = generateToken(QStringLiteral("u_sc_cs"));
+    m_currentScRequestToken = generateToken(tokenPrefix);
     m_currentScRequestPath = expectedRequestPath(m_currentScRequestToken);
 
-    QDBusConnection::sessionBus().connect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
+    setPortalSignalConnected(
+        true,
+        m_portalService,
         m_currentScRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
+        kRequestIface,
         QStringLiteral("Response"),
         this,
         SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
     );
+}
+
+void PortalManager::cleanupPendingScRequest(bool closeOnPortal) {
+    if (m_scTimeoutTimer) {
+        m_scTimeoutTimer->stop();
+    }
+    if (!m_currentScRequestPath.isEmpty()) {
+        setPortalSignalConnected(
+            false,
+            m_portalService,
+            m_currentScRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
+        );
+        if (closeOnPortal) {
+            sendCloseCall(m_portalService, m_currentScRequestPath, kRequestIface, false);
+        }
+        m_currentScRequestPath.clear();
+    }
+    m_currentScRequestToken.clear();
+}
+
+void PortalManager::cleanupScSession(bool closeOnPortal, bool synchronous) {
+    QString sessionPath;
+    QString signalPath;
+    QString service;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        sessionPath = m_shortcutsSessionPath.path();
+        signalPath = m_connectedScSessionSignalPath.path();
+        service = m_portalService;
+        m_shortcutsSessionPath = QDBusObjectPath{};
+        m_connectedScSessionSignalPath = QDBusObjectPath{};
+        m_shortcutsActive = false;
+    }
+
+    setPortalSignalConnected(
+        false,
+        service,
+        signalPath,
+        kSessionIface,
+        QStringLiteral("Closed"),
+        this,
+        SLOT(handleShortcutsSessionClosed())
+    );
+
+    if (closeOnPortal && !sessionPath.isEmpty()) {
+        sendCloseCall(service, sessionPath, kSessionIface, synchronous);
+    }
+}
+
+void PortalManager::handleScCallFinished(
+    QDBusPendingCallWatcher* watcher,
+    const QString& expectedPath,
+    quint64 generation
+) {
+    watcher->deleteLater();
+
+    if (generation != m_scGeneration || m_currentScRequestPath != expectedPath) {
+        return;
+    }
+
+    QDBusPendingReply<QDBusObjectPath> reply(*watcher);
+    if (reply.isError()) {
+        const QString errMsg = reply.error().message();
+        cleanupPendingScRequest(false);
+        cleanupScSession(true);
+        emit shortcutsStateChanged(false, QStringLiteral("GlobalShortcuts portal error: %1").arg(errMsg));
+        return;
+    }
+
+    const QString actualPath = reply.value().path();
+    if (!actualPath.isEmpty() && actualPath != m_currentScRequestPath) {
+        setPortalSignalConnected(
+            false,
+            m_portalService,
+            m_currentScRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
+        );
+        m_currentScRequestPath = actualPath;
+        setPortalSignalConnected(
+            true,
+            m_portalService,
+            m_currentScRequestPath,
+            kRequestIface,
+            QStringLiteral("Response"),
+            this,
+            SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
+        );
+    }
+}
+
+void PortalManager::onScRequestTimeout() {
+    ++m_scGeneration;
+    cleanupPendingScRequest(true);
+    cleanupScSession(true);
+    emit shortcutsStateChanged(false, QStringLiteral("Timed out waiting for Wayland shortcuts portal"));
+}
+
+void PortalManager::initGlobalShortcuts(const QString& toggleTrigger, const QString& stopTrigger) {
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        if (!toggleTrigger.isEmpty()) m_requestedToggleTrigger = toggleTrigger;
+        if (!stopTrigger.isEmpty()) m_requestedStopTrigger = stopTrigger;
+    }
+
+    ++m_scGeneration;
+    cleanupPendingScRequest(true);
+    cleanupScSession(true);
+
+    subscribeScRequest(QStringLiteral("u_sc_cs"));
 
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), m_currentScRequestToken);
     options.insert(QStringLiteral("session_handle_token"), generateToken(QStringLiteral("s_sc")));
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.GlobalShortcuts"),
+        m_portalService,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kGlobalShortcutsIface),
         QStringLiteral("CreateSession")
     );
     msg << options;
 
-    QDBusMessage reply = QDBusConnection::sessionBus().call(msg);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
-        emit shortcutsStateChanged(false, QStringLiteral("Erreur de création session raccourcis"));
-    }
+    const quint64 gen = m_scGeneration;
+    const QString expectedPath = m_currentScRequestPath;
+    m_scTimeoutTimer->start(m_nonInteractiveTimeoutMs);
+
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, expectedPath, gen] {
+        handleScCallFinished(watcher, expectedPath, gen);
+    });
 }
 
 QString PortalManager::formatTriggerForXdg(const QString& trigger) {
@@ -439,8 +784,15 @@ QString PortalManager::formatTriggerForXdg(const QString& trigger) {
 }
 
 void PortalManager::rebindShortcuts(const QString& toggleTrigger, const QString& stopTrigger) {
-    if (!toggleTrigger.isEmpty()) m_requestedToggleTrigger = toggleTrigger;
-    if (!stopTrigger.isEmpty()) m_requestedStopTrigger = stopTrigger;
+    QString reqToggle;
+    QString reqStop;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        if (!toggleTrigger.isEmpty()) m_requestedToggleTrigger = toggleTrigger;
+        if (!stopTrigger.isEmpty()) m_requestedStopTrigger = stopTrigger;
+        reqToggle = m_requestedToggleTrigger;
+        reqStop = m_requestedStopTrigger;
+    }
 
     // 1. Unregister previously bound actions in KGlobalAccel to clear any stale Plasma state
     QDBusMessage unregToggle = QDBusMessage::createMethodCall(
@@ -450,7 +802,7 @@ void PortalManager::rebindShortcuts(const QString& toggleTrigger, const QString&
         QStringLiteral("unregister")
     );
     unregToggle << QStringLiteral("fr.perso.Autoclicker") << QStringLiteral("toggle");
-    QDBusConnection::sessionBus().call(unregToggle);
+    QDBusConnection::sessionBus().send(unregToggle);
 
     QDBusMessage unregStop = QDBusMessage::createMethodCall(
         QStringLiteral("org.kde.kglobalaccel"),
@@ -459,44 +811,27 @@ void PortalManager::rebindShortcuts(const QString& toggleTrigger, const QString&
         QStringLiteral("unregister")
     );
     unregStop << QStringLiteral("fr.perso.Autoclicker") << QStringLiteral("stop");
-    QDBusConnection::sessionBus().call(unregStop);
+    QDBusConnection::sessionBus().send(unregStop);
 
-    // 2. Close current shortcuts portal session if active
-    QDBusObjectPath oldSession;
-    {
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        oldSession = m_shortcutsSessionPath;
-        m_shortcutsSessionPath = QDBusObjectPath{};
-        m_shortcutsActive = false;
-    }
-
-    if (!oldSession.path().isEmpty()) {
-        QDBusMessage closeMsg = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.portal.Desktop"),
-            oldSession.path(),
-            QStringLiteral("org.freedesktop.portal.Session"),
-            QStringLiteral("Close")
-        );
-        QDBusConnection::sessionBus().call(closeMsg);
-    }
-
-    // 3. Create fresh portal session and bind with updated triggers
-    initGlobalShortcuts(m_requestedToggleTrigger, m_requestedStopTrigger);
+    // 2. Create fresh portal session and bind with updated triggers (cleans up old session)
+    initGlobalShortcuts(reqToggle, reqStop);
 }
 
 void PortalManager::configureShortcuts() {
     QDBusObjectPath scSession;
+    QString service;
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
         scSession = m_shortcutsSessionPath;
+        service = m_portalService;
     }
 
     if (!scSession.path().isEmpty()) {
         QVariantMap options;
         QDBusMessage msg = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.portal.Desktop"),
-            QStringLiteral("/org/freedesktop/portal/desktop"),
-            QStringLiteral("org.freedesktop.portal.GlobalShortcuts"),
+            service,
+            QString::fromLatin1(kPortalPath),
+            QString::fromLatin1(kGlobalShortcutsIface),
             QStringLiteral("ConfigureShortcuts")
         );
         msg << QVariant::fromValue(scSession)
@@ -513,31 +848,31 @@ void PortalManager::configureShortcuts() {
 }
 
 void PortalManager::requestBindShortcuts() {
-    m_currentScRequestToken = generateToken(QStringLiteral("u_sc_bs"));
-    m_currentScRequestPath = expectedRequestPath(m_currentScRequestToken);
+    subscribeScRequest(QStringLiteral("u_sc_bs"));
 
-    QDBusConnection::sessionBus().connect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        m_currentScRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
-        QStringLiteral("Response"),
-        this,
-        SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
-    );
+    QString reqToggle;
+    QString reqStop;
+    QDBusObjectPath scSession;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        reqToggle = m_requestedToggleTrigger;
+        reqStop = m_requestedStopTrigger;
+        scSession = m_shortcutsSessionPath;
+    }
 
     QList<PortalShortcut> shortcutsList;
     shortcutsList.append(PortalShortcut{
         QStringLiteral("toggle"),
         QVariantMap{
             {QStringLiteral("description"), QStringLiteral("Démarrer / Arrêter l'autoclicker")},
-            {QStringLiteral("preferred_trigger"), formatTriggerForXdg(m_requestedToggleTrigger)}
+            {QStringLiteral("preferred_trigger"), formatTriggerForXdg(reqToggle)}
         }
     });
     shortcutsList.append(PortalShortcut{
         QStringLiteral("stop"),
         QVariantMap{
             {QStringLiteral("description"), QStringLiteral("Arrêt immédiat de l'autoclicker")},
-            {QStringLiteral("preferred_trigger"), formatTriggerForXdg(m_requestedStopTrigger)}
+            {QStringLiteral("preferred_trigger"), formatTriggerForXdg(reqStop)}
         }
     });
 
@@ -545,56 +880,56 @@ void PortalManager::requestBindShortcuts() {
     options.insert(QStringLiteral("handle_token"), m_currentScRequestToken);
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.GlobalShortcuts"),
+        m_portalService,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kGlobalShortcutsIface),
         QStringLiteral("BindShortcuts")
     );
-
-    QDBusObjectPath scSession;
-    {
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        scSession = m_shortcutsSessionPath;
-    }
 
     msg << QVariant::fromValue(scSession)
         << QVariant::fromValue(shortcutsList)
         << QStringLiteral("") // Parent window
         << options;
 
-    QDBusMessage reply = QDBusConnection::sessionBus().call(msg);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
-        qWarning() << "BindShortcuts call error:" << reply.errorMessage();
-        emit shortcutsStateChanged(false, QStringLiteral("Erreur: %1").arg(reply.errorMessage()));
-    }
+    const quint64 gen = m_scGeneration;
+    const QString expectedPath = m_currentScRequestPath;
+    m_scTimeoutTimer->start(m_interactiveTimeoutMs);
+
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, expectedPath, gen] {
+        handleScCallFinished(watcher, expectedPath, gen);
+    });
 }
 
 void PortalManager::handleGlobalShortcutsResponse(uint responseCode, const QVariantMap& results) {
-    QDBusConnection::sessionBus().disconnect(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        m_currentScRequestPath,
-        QStringLiteral("org.freedesktop.portal.Request"),
-        QStringLiteral("Response"),
-        this,
-        SLOT(handleGlobalShortcutsResponse(uint, QVariantMap))
-    );
+    cleanupPendingScRequest(false);
 
     if (responseCode != 0) {
-        emit shortcutsStateChanged(false, QStringLiteral("Raccourcis non accordés ou refusés"));
+        cleanupScSession(true);
+        emit shortcutsStateChanged(false, QStringLiteral("Shortcuts not granted or refused"));
         return;
     }
 
     if (results.contains(QStringLiteral("session_handle"))) {
-        QString pathStr = results.value(QStringLiteral("session_handle")).toString();
+        const QString pathStr = results.value(QStringLiteral("session_handle")).toString();
+        if (pathStr.isEmpty() || !pathStr.startsWith(QLatin1Char('/'))) {
+            cleanupScSession(true);
+            emit shortcutsStateChanged(false, QStringLiteral("Invalid shortcuts session handle"));
+            return;
+        }
+        const QDBusObjectPath pathObj(pathStr);
         {
             std::lock_guard<std::mutex> lock(m_sessionMutex);
-            m_shortcutsSessionPath = QDBusObjectPath(pathStr);
+            m_shortcutsSessionPath = pathObj;
+            m_connectedScSessionSignalPath = pathObj;
         }
 
-        QDBusConnection::sessionBus().connect(
-            QStringLiteral("org.freedesktop.portal.Desktop"),
+        setPortalSignalConnected(
+            true,
+            m_portalService,
             pathStr,
-            QStringLiteral("org.freedesktop.portal.Session"),
+            kSessionIface,
             QStringLiteral("Closed"),
             this,
             SLOT(handleShortcutsSessionClosed())
@@ -602,8 +937,13 @@ void PortalManager::handleGlobalShortcutsResponse(uint responseCode, const QVari
 
         requestBindShortcuts();
     } else if (results.contains(QStringLiteral("shortcuts"))) {
-        QString toggleEffective = m_requestedToggleTrigger;
-        QString stopEffective = m_requestedStopTrigger;
+        QString toggleEffective;
+        QString stopEffective;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            toggleEffective = m_requestedToggleTrigger;
+            stopEffective = m_requestedStopTrigger;
+        }
 
         // Try to read actual assigned triggers from results
         QVariant scVal = results.value(QStringLiteral("shortcuts"));
@@ -632,10 +972,11 @@ void PortalManager::handleGlobalShortcutsResponse(uint responseCode, const QVari
 
         // Connect to Activated signal once to prevent duplicate triggers across rebinds
         if (!m_shortcutSignalConnected) {
-            bool ok = QDBusConnection::sessionBus().connect(
-                QStringLiteral("org.freedesktop.portal.Desktop"),
-                QStringLiteral("/org/freedesktop/portal/desktop"),
-                QStringLiteral("org.freedesktop.portal.GlobalShortcuts"),
+            bool ok = setPortalSignalConnected(
+                true,
+                m_portalService,
+                QString::fromLatin1(kPortalPath),
+                kGlobalShortcutsIface,
                 QStringLiteral("Activated"),
                 this,
                 SLOT(handleShortcutActivated(QDBusObjectPath, QString, qulonglong, QVariantMap))
@@ -645,21 +986,21 @@ void PortalManager::handleGlobalShortcutsResponse(uint responseCode, const QVari
             }
         }
 
-        emit effectiveShortcutsUpdated(m_toggleShortcutDesc, m_stopShortcutDesc);
+        emit effectiveShortcutsUpdated(toggleEffective, stopEffective);
         if (toggleValid && stopValid) {
             emit shortcutsStateChanged(
                 true,
-                QStringLiteral("Raccourcis globaux actifs (%1 / %2)").arg(m_toggleShortcutDesc, m_stopShortcutDesc)
+                QStringLiteral("Global shortcuts active (%1 / %2)").arg(toggleEffective, stopEffective)
             );
         } else if (toggleValid || stopValid) {
             emit shortcutsStateChanged(
                 true,
-                QStringLiteral("Raccourcis partiels (%1 / %2)").arg(m_toggleShortcutDesc, m_stopShortcutDesc)
+                QStringLiteral("Partial global shortcuts (%1 / %2)").arg(toggleEffective, stopEffective)
             );
         } else {
             emit shortcutsStateChanged(
                 false,
-                QStringLiteral("Aucun raccourci actif (définis sur 'none')")
+                QStringLiteral("No active shortcuts (set to 'none')")
             );
         }
     }
@@ -671,9 +1012,21 @@ void PortalManager::handleShortcutActivated(
     qulonglong timestamp,
     const QVariantMap& options
 ) {
-    Q_UNUSED(sessionHandle);
     Q_UNUSED(timestamp);
     Q_UNUSED(options);
+
+    QDBusObjectPath activeSession;
+    {
+        std::lock_guard<std::mutex> lock(m_sessionMutex);
+        if (!m_shortcutsActive || m_shortcutsSessionPath.path().isEmpty()) {
+            return;
+        }
+        activeSession = m_shortcutsSessionPath;
+    }
+
+    if (!sessionHandle.path().isEmpty() && sessionHandle != activeSession) {
+        return;
+    }
 
     if (actionId == QStringLiteral("toggle")) {
         emit toggleShortcutTriggered();
@@ -683,28 +1036,28 @@ void PortalManager::handleShortcutActivated(
 }
 
 void PortalManager::handleShortcutsSessionClosed() {
-    {
-        std::lock_guard<std::mutex> lock(m_sessionMutex);
-        m_shortcutsActive = false;
-        m_shortcutsSessionPath = QDBusObjectPath{};
-    }
-    emit shortcutsStateChanged(false, QStringLiteral("Session raccourcis fermée"));
+    ++m_scGeneration;
+    cleanupPendingScRequest(false);
+    cleanupScSession(false);
+    emit shortcutsStateChanged(false, QStringLiteral("Shortcuts session closed"));
 }
 
 bool PortalManager::sendButton(uint32_t button, bool pressed) {
     QDBusObjectPath sessionPath;
+    QString service;
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
         if (m_state != PortalState::Active || m_remoteDesktopSessionPath.path().isEmpty()) {
             return false;
         }
         sessionPath = m_remoteDesktopSessionPath;
+        service = m_portalService;
     }
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.RemoteDesktop"),
+        service,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kRemoteDesktopIface),
         QStringLiteral("NotifyPointerButton")
     );
 
@@ -718,18 +1071,20 @@ bool PortalManager::sendButton(uint32_t button, bool pressed) {
 
 bool PortalManager::sendMotion(double dx, double dy) {
     QDBusObjectPath sessionPath;
+    QString service;
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
         if (m_state != PortalState::Active || m_remoteDesktopSessionPath.path().isEmpty()) {
             return false;
         }
         sessionPath = m_remoteDesktopSessionPath;
+        service = m_portalService;
     }
 
     QDBusMessage msg = QDBusMessage::createMethodCall(
-        QStringLiteral("org.freedesktop.portal.Desktop"),
-        QStringLiteral("/org/freedesktop/portal/desktop"),
-        QStringLiteral("org.freedesktop.portal.RemoteDesktop"),
+        service,
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kRemoteDesktopIface),
         QStringLiteral("NotifyPointerMotionRelative")
     );
 
@@ -742,35 +1097,17 @@ bool PortalManager::sendMotion(double dx, double dy) {
 }
 
 void PortalManager::closeSessions() {
-    QDBusObjectPath rdPath;
-    QDBusObjectPath scPath;
+    ++m_rdGeneration;
+    ++m_scGeneration;
+    cleanupPendingRdRequest(true);
+    cleanupPendingScRequest(true);
+
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
-        rdPath = m_remoteDesktopSessionPath;
-        scPath = m_shortcutsSessionPath;
         m_state = PortalState::Closed;
-        m_shortcutsActive = false;
-        m_remoteDesktopSessionPath = QDBusObjectPath{};
-        m_shortcutsSessionPath = QDBusObjectPath{};
+        m_lastStatusMessage = QStringLiteral("Session closed");
     }
 
-    if (!rdPath.path().isEmpty()) {
-        QDBusMessage closeMsg = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.portal.Desktop"),
-            rdPath.path(),
-            QStringLiteral("org.freedesktop.portal.Session"),
-            QStringLiteral("Close")
-        );
-        QDBusConnection::sessionBus().call(closeMsg);
-    }
-
-    if (!scPath.path().isEmpty()) {
-        QDBusMessage closeMsg = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.portal.Desktop"),
-            scPath.path(),
-            QStringLiteral("org.freedesktop.portal.Session"),
-            QStringLiteral("Close")
-        );
-        QDBusConnection::sessionBus().call(closeMsg);
-    }
+    cleanupRdSession(true, true);
+    cleanupScSession(true, true);
 }

@@ -48,3 +48,39 @@ add_executable(tst_DebugInfo
 target_include_directories(tst_DebugInfo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(tst_DebugInfo PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::DBus Qt6::Test)
 add_test(NAME tst_DebugInfo COMMAND tst_DebugInfo)
+
+# Test PortalManager
+add_executable(tst_PortalManager
+    tst_PortalManager.cpp
+    FakePortalDesktop.hpp
+    ../src/PortalManager.cpp
+    ../src/PortalManager.hpp
+)
+target_include_directories(tst_PortalManager PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(tst_PortalManager PRIVATE Qt6::Core Qt6::Gui Qt6::DBus Qt6::Test)
+add_test(NAME tst_PortalManager COMMAND tst_PortalManager)
+
+# Test MainWindow & Settings (user flows and edge cases)
+add_executable(tst_MainWindow
+    tst_MainWindow.cpp
+    FakePortalDesktop.hpp
+    FakeInputInjector.hpp
+    ../src/MainWindow.cpp
+    ../src/MainWindow.hpp
+    ../src/DebugDialog.cpp
+    ../src/DebugDialog.hpp
+    ../src/PortalManager.cpp
+    ../src/PortalManager.hpp
+    ../src/ClickController.cpp
+    ../src/ClickController.hpp
+    ../src/TimingPolicy.cpp
+    ../src/TimingPolicy.hpp
+    ../src/Settings.cpp
+    ../src/Settings.hpp
+    ../src/TrayController.cpp
+    ../src/TrayController.hpp
+)
+target_include_directories(tst_MainWindow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(tst_MainWindow PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::DBus Qt6::Test)
+add_test(NAME tst_MainWindow COMMAND tst_MainWindow)
+set_tests_properties(tst_MainWindow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
