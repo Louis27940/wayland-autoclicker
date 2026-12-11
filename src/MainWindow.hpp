@@ -1,25 +1,25 @@
 #pragma once
 
-#include <QMainWindow>
-#include <QSpinBox>
-#include <QComboBox>
 #include <QCheckBox>
-#include <QPushButton>
-#include <QLabel>
+#include <QCloseEvent>
+#include <QComboBox>
 #include <QGroupBox>
 #include <QKeySequenceEdit>
-#include <QCloseEvent>
-#include <memory>
+#include <QLabel>
+#include <QMainWindow>
+#include <QPushButton>
+#include <QSpinBox>
 #include "ClickController.hpp"
 #include "PortalManager.hpp"
 #include "Settings.hpp"
 #include "TrayController.hpp"
 
-class TrayController;
 class DebugDialog;
+class QHBoxLayout;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
+    Q_DISABLE_COPY_MOVE(MainWindow)
 
 public:
     MainWindow(
@@ -31,9 +31,10 @@ public:
     );
     ~MainWindow() override;
 
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 protected:
     void closeEvent(QCloseEvent* event) override;
-    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void onIntervalSpinBoxChanged();
@@ -59,11 +60,19 @@ private slots:
 
 private:
     void setupUi();
+    QGroupBox* createIntervalGroup();
+    QHBoxLayout* createOptionsRow();
+    QGroupBox* createShortcutsGroup();
+    QHBoxLayout* createActionButtonsLayout();
+    QGroupBox* createStatusGroup();
+    void connectUiSignals();
+    void connectBackendSignals();
+
     void loadSettings();
     void saveSettings();
     void updateJitterMax();
     void updatePortalStatusUi(PortalManager::PortalState state, const QString& message);
-    std::chrono::milliseconds calculateTotalInterval() const;
+    [[nodiscard]] std::chrono::milliseconds calculateTotalInterval() const;
     void setSpinBoxesFromInterval(std::chrono::milliseconds interval);
 
     void validateShortcutInputs();
@@ -97,7 +106,12 @@ private:
     QPushButton* m_applyShortcutsButton{nullptr};
     QPushButton* m_configureShortcutsButton{nullptr};
 
-    static bool isSequenceValidForGlobal(const QKeySequence& seq, QString& reason);
+    struct ShortcutValidation {
+        bool valid{false};
+        QString reason;
+    };
+
+    [[nodiscard]] static ShortcutValidation validateGlobalSequence(const QKeySequence& seq);
 
     // UI Widgets - Actions
     QPushButton* m_startButton{nullptr};

@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QSettings>
 #include <chrono>
+#include <cstdint>
 #include "ClickController.hpp"
 
 class Settings : public QObject {
