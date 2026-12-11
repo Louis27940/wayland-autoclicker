@@ -388,7 +388,7 @@ void tst_MainWindow::testSessionClosedMidRunStopsClickerAndUpdatesUi() {
 
     QVERIFY(startBtn->isEnabled());
     QVERIFY(!stopBtn->isEnabled());
-    QVERIFY(runLabel->text().contains(QStringLiteral("Session Wayland fermée")));
+    QVERIFY(runLabel->text().contains(QStringLiteral("Wayland session closed")));
     QCOMPARE(portalLabel->text(), QStringLiteral("Wayland: Session closed"));
     QCOMPARE(authBtn->text(), QStringLiteral("Authorize Wayland"));
     QVERIFY(authBtn->isEnabled());

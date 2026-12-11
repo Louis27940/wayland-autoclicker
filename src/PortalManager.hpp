@@ -145,8 +145,8 @@ private:
     bool m_shortcutSignalConnected{false};
     QString m_requestedToggleTrigger{QStringLiteral("F6")};
     QString m_requestedStopTrigger{QStringLiteral("F7")};
-    QString m_toggleShortcutDesc{QStringLiteral("Bascule (F6)")};
-    QString m_stopShortcutDesc{QStringLiteral("Arrêt (F7)")};
+    QString m_toggleShortcutDesc{QStringLiteral("Toggle (F6)")};
+    QString m_stopShortcutDesc{QStringLiteral("Stop (F7)")};
 
     QString m_currentRdRequestToken;
     QString m_currentRdRequestPath;

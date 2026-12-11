@@ -180,7 +180,7 @@ void MainWindow::setupUi() {
 
     m_configureShortcutsButton = new QPushButton(QStringLiteral("KDE Config"), this);
     m_configureShortcutsButton->setFixedWidth(90);
-    m_configureShortcutsButton->setToolTip(QStringLiteral("Ouvrir la configuration des raccourcis dans les paramètres système de KDE"));
+    m_configureShortcutsButton->setToolTip(QStringLiteral("Open shortcut configuration in KDE System Settings"));
 
     shortcutsLayout->addWidget(new QLabel(QStringLiteral("Toggle:"), this));
     shortcutsLayout->addWidget(m_toggleShortcutEdit);
@@ -227,7 +227,7 @@ void MainWindow::setupUi() {
 
     auto* runStatusLayout = new QHBoxLayout();
     runStatusLayout->setSpacing(8);
-    m_runStatusLabel = new QLabel(QStringLiteral("Run: Inactif"), this);
+    m_runStatusLabel = new QLabel(QStringLiteral("Run: Idle"), this);
     m_debugInfoButton = new QPushButton(QStringLiteral("Show Debug Info"), this);
     m_debugInfoButton->setFixedWidth(130);
     runStatusLayout->addWidget(m_runStatusLabel, 1);
@@ -355,7 +355,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             auto* edit = qobject_cast<QWidget*>(watched);
             QToolTip::showText(
                 edit ? edit->mapToGlobal(QPoint(0, edit->height())) : QCursor::pos(),
-                QStringLiteral("Les touches de verrouillage (Verr num, Verr maj) ne sont pas autorisées"),
+                QStringLiteral("Lock keys (NumLock, CapsLock, ScrollLock) are not allowed"),
                 edit
             );
             return true; // Drop event completely
@@ -366,7 +366,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 
 bool MainWindow::isSequenceValidForGlobal(const QKeySequence& seq, QString& reason) {
     if (seq.isEmpty()) {
-        reason = QStringLiteral("Le raccourci ne peut pas être vide.");
+        reason = QStringLiteral("Shortcut cannot be empty.");
         return false;
     }
     QKeyCombination comb = seq[0];
@@ -374,13 +374,13 @@ bool MainWindow::isSequenceValidForGlobal(const QKeySequence& seq, QString& reas
     auto key = comb.key();
 
     if (key == Qt::Key_NumLock || key == Qt::Key_CapsLock || key == Qt::Key_ScrollLock) {
-        reason = QStringLiteral("Les touches de verrouillage (Verr num, Verr maj) ne sont pas autorisées comme déclencheurs.");
+        reason = QStringLiteral("Lock keys (NumLock, CapsLock, ScrollLock) are not allowed as triggers.");
         return false;
     }
 
     if (key == Qt::Key_Control || key == Qt::Key_Alt || key == Qt::Key_Shift || key == Qt::Key_Meta ||
         key == Qt::Key_Super_L || key == Qt::Key_Super_R) {
-        reason = QStringLiteral("Un modificateur seul n'est pas un raccourci complet.");
+        reason = QStringLiteral("A modifier alone is not a complete shortcut.");
         return false;
     }
 
@@ -391,7 +391,7 @@ bool MainWindow::isSequenceValidForGlobal(const QKeySequence& seq, QString& reas
                        mods.testFlag(Qt::MetaModifier);
 
     if (!isFunctionKey && !hasModifier) {
-        reason = QStringLiteral("Un raccourci global nécessite une touche de fonction (F1-F12) ou un modificateur (ex: Ctrl+O, Alt+S, Meta+O). Les lettres et signes seuls ne sont pas interceptés globalement.");
+        reason = QStringLiteral("A global shortcut requires a function key (F1-F12) or a modifier (e.g., Ctrl+O, Alt+S, Meta+O). Bare letters and symbols cannot be intercepted globally.");
         return false;
     }
 
@@ -481,11 +481,11 @@ void MainWindow::onApplyShortcutsClicked() {
 
     QString reason;
     if (!isSequenceValidForGlobal(toggleSeq, reason)) {
-        QMessageBox::warning(this, QStringLiteral("Raccourci Démarrer / Toggle invalide"), reason);
+        QMessageBox::warning(this, QStringLiteral("Invalid Toggle Shortcut"), reason);
         return;
     }
     if (!isSequenceValidForGlobal(stopSeq, reason)) {
-        QMessageBox::warning(this, QStringLiteral("Raccourci Arrêt invalide"), reason);
+        QMessageBox::warning(this, QStringLiteral("Invalid Stop Shortcut"), reason);
         return;
     }
 
@@ -723,7 +723,7 @@ void MainWindow::onRunStarted() {
     m_stopButton->update();
     m_stopButton->repaint();
     m_trayController->setRunning(true);
-    m_runStatusLabel->setText(QStringLiteral("Run: Démarré..."));
+    m_runStatusLabel->setText(QStringLiteral("Run: Starting..."));
     m_runStatusLabel->setStyleSheet(QStringLiteral("color: #2980b9; font-weight: bold;"));
 }
 
@@ -739,32 +739,32 @@ void MainWindow::onRunFinished(ClickController::StopReason reason) {
     QString reasonStr;
     switch (reason) {
         case ClickController::StopReason::Manual:
-            reasonStr = QStringLiteral("Arrêt manuel");
+            reasonStr = QStringLiteral("Manual stop");
             break;
         case ClickController::StopReason::AutoStopTimer:
-            reasonStr = QStringLiteral("Arrêt automatique (temps écoulé)");
+            reasonStr = QStringLiteral("Auto-stop (time limit reached)");
             break;
         case ClickController::StopReason::InjectionFailure:
-            reasonStr = QStringLiteral("Échecs répétés d'injection");
+            reasonStr = QStringLiteral("Repeated injection failures");
             break;
         case ClickController::StopReason::SessionClosed:
-            reasonStr = QStringLiteral("Session Wayland fermée");
+            reasonStr = QStringLiteral("Wayland session closed");
             break;
         case ClickController::StopReason::SignalTerminated:
-            reasonStr = QStringLiteral("Signal système");
+            reasonStr = QStringLiteral("System signal");
             break;
     }
 
-    m_runStatusLabel->setText(QStringLiteral("Run: Inactif (%1)").arg(reasonStr));
+    m_runStatusLabel->setText(QStringLiteral("Run: Idle (%1)").arg(reasonStr));
     m_runStatusLabel->setStyleSheet(QStringLiteral("color: #2c3e50;"));
 }
 
 void MainWindow::onCountdownTick(int remaining) {
     if (remaining > 0) {
-        m_runStatusLabel->setText(QStringLiteral("Run: Démarrage dans %1 s...").arg(remaining));
+        m_runStatusLabel->setText(QStringLiteral("Run: Starting in %1 s...").arg(remaining));
         m_runStatusLabel->setStyleSheet(QStringLiteral("color: #e67e22; font-weight: bold;"));
     } else {
-        m_runStatusLabel->setText(QStringLiteral("Run: En cours"));
+        m_runStatusLabel->setText(QStringLiteral("Run: Running"));
         m_runStatusLabel->setStyleSheet(QStringLiteral("color: #27ae60; font-weight: bold;"));
     }
 }
@@ -773,19 +773,19 @@ void MainWindow::onAutoStopTick(int remaining) {
     int h = remaining / 3600;
     int m = (remaining % 3600) / 60;
     int s = remaining % 60;
-    m_runStatusLabel->setText(QStringLiteral("Run: En cours (Arrêt auto dans %1h %2m %3s)").arg(h).arg(m).arg(s));
+    m_runStatusLabel->setText(QStringLiteral("Run: Running (Auto-stop in %1h %2m %3s)").arg(h).arg(m).arg(s));
 }
 
 void MainWindow::onInjectionError(const QString& error) {
-    QMessageBox::critical(this, QStringLiteral("Erreur d'injection"), error);
+    QMessageBox::critical(this, QStringLiteral("Injection Error"), error);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (m_clickController->isRunning()) {
         auto res = QMessageBox::question(
             this,
-            QStringLiteral("Autoclicker en cours"),
-            QStringLiteral("L'autoclicker est en cours d'exécution. Voulez-vous le réduire en zone de notification ?"),
+            QStringLiteral("Autoclicker Running"),
+            QStringLiteral("The autoclicker is currently running. Do you want to minimize it to the system tray?"),
             QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel
         );
 
