@@ -23,12 +23,13 @@ The application relies exclusively on standardized XDG Desktop Portal D-Bus inte
 - **Native Wayland Global Shortcuts**:
   - Two XDG Desktop Portal shortcuts: Start/Stop toggle and an idempotent emergency stop.
   - Direct in-app key sequence capture and rebinding, or configuration through the native KDE Plasma shortcut settings.
-  - Bidirectional synchronization with the portal and automatic filtering of modifier lock keys (NumLock, CapsLock).
+  - Bidirectional synchronization with the portal and automatic filtering of modifier lock keys (NumLock, CapsLock, ScrollLock).
 - **Diagnostics and Debug Window**:
   - Real-time process resource metrics: resident set size (RSS), peak memory (HWM), virtual memory size (VSIZE), and active thread count.
   - Detailed XDG Desktop Portal D-Bus session states and persistent restore token information.
-  - Real-time engine statistics (injection attempts, button releases, net displacement).
+  - Real-time engine statistics (engine status, total injected actions, active mode, interval/jitter, configured button, and safety limits).
 - **System Integration**:
+  - Live Wayland portal status indicator with a manual authorization/retry button (**Authorize Wayland** / **Retry**).
   - System tray icon with dynamic run-state indicator and context menu.
   - Secure settings persistence in `~/.config/Perso/WaylandAutoclicker.conf` with restricted owner-only permissions (0600 on file, 0700 on directory).
 
@@ -38,13 +39,13 @@ The application relies exclusively on standardized XDG Desktop Portal D-Bus inte
 
 The application is built with modern C++20 and Qt6, structured into decoupled single-responsibility modules:
 
-- `PortalManager` ([src/PortalManager.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/PortalManager.hpp)): Manages asynchronous lifecycles of XDG Desktop Portal sessions (`RemoteDesktop` and `GlobalShortcuts`), listens to D-Bus signals, generates cryptographically secure request tokens, and provides the concrete input injector.
-- `InputInjector` ([src/InputInjector.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/InputInjector.hpp)): Thread-safe abstract interface decoupling click and movement execution from D-Bus internals.
-- `ClickController` ([src/ClickController.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/ClickController.hpp)): Controls the dedicated background worker based on `std::jthread` and `std::stop_token`. Employs `std::condition_variable_any` to ensure instant wakeups without blocking sleeps.
-- `TimingPolicy` ([src/TimingPolicy.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/TimingPolicy.hpp)): Pure domain module (no Qt or D-Bus dependencies) computing absolute deadlines, jitter offsets, and defensive parameter clamping.
-- `DebugDialog` ([src/DebugDialog.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/DebugDialog.hpp)): Diagnostic dialog inspecting system metrics from `/proc/self/status` and live engine state.
-- `Settings` ([src/Settings.hpp](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/src/Settings.hpp)): Encapsulates `QSettings` while enforcing secure POSIX file permissions.
-- `MainWindow` / `TrayController`: Compact graphical user interface and desktop tray integration.
+- `PortalManager` ([src/PortalManager.hpp](src/PortalManager.hpp)): Manages asynchronous lifecycles of XDG Desktop Portal sessions (`RemoteDesktop` and `GlobalShortcuts`) with request timeouts, single-use `restore_token` persistence/rotation in `SelectDevices`, D-Bus signal handling, cryptographically secure request tokens, and concrete input injection.
+- `InputInjector` ([src/InputInjector.hpp](src/InputInjector.hpp)): Thread-safe abstract interface decoupling click and movement execution from D-Bus internals.
+- `ClickController` ([src/ClickController.hpp](src/ClickController.hpp)): Controls the dedicated background worker based on `std::jthread` and `std::stop_token`. Employs `std::condition_variable_any` to ensure instant wakeups without blocking sleeps.
+- `TimingPolicy` ([src/TimingPolicy.hpp](src/TimingPolicy.hpp)): Pure domain module (no Qt or D-Bus dependencies) computing absolute deadlines, jitter offsets, and defensive parameter clamping.
+- `DebugDialog` ([src/DebugDialog.hpp](src/DebugDialog.hpp)): Diagnostic dialog inspecting system metrics from `/proc/self/status` and live engine state.
+- `Settings` ([src/Settings.hpp](src/Settings.hpp)): Encapsulates `QSettings` while enforcing secure POSIX file permissions.
+- `MainWindow` ([src/MainWindow.hpp](src/MainWindow.hpp)) / `TrayController` ([src/TrayController.hpp](src/TrayController.hpp)): Compact graphical user interface, Wayland authorization status/retry controls, and desktop tray integration.
 
 ---
 
@@ -80,7 +81,7 @@ sudo apt install build-essential cmake ninja-build qt6-base-dev libxkbcommon-dev
 ### 1. Configure and Build
 
 ```bash
-cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
 cmake --build build
 ```
 
@@ -93,7 +94,7 @@ ctest --test-dir build --output-on-failure
 ### 3. Local Installation (recommended to ~/.local)
 
 ```bash
-cmake --install build --prefix ~/.local
+cmake --install build --strip --prefix ~/.local
 ```
 
 Once installed, the application is available in your desktop application launcher or via command line:
@@ -107,7 +108,8 @@ Once installed, the application is available in your desktop application launche
 
 1. **First Launch**:
    - On initial start, KDE Plasma presents a permission dialog requesting access to pointer emulation (`RemoteDesktop`).
-   - Check the option to remember the authorization. A secure persistent restore token will be saved for future sessions.
+   - Check the option to remember the authorization. A single-use persistent `restore_token` is saved and automatically rotated on each subsequent launch.
+   - If the dialog is dismissed or fails to appear (for example after a Qt/Plasma update), check the **Wayland** status in the footer and click **Authorize Wayland** / **Retry** to retry.
 2. **Shortcut Setup**:
    - Default suggested triggers are `F6` (Toggle Start / Stop) and `F7` (Emergency Stop).
    - Customize shortcuts directly within the UI (Toggle and Stop inputs) or click **KDE Config** to configure via the native Plasma settings module.
@@ -116,7 +118,7 @@ Once installed, the application is available in your desktop application launche
    - Click **Start** or trigger your global shortcut.
    - Press the stop shortcut at any time to halt operations immediately.
 4. **Diagnostics**:
-   - Click the **Debug** button to view real-time memory metrics, D-Bus session descriptors, and injection telemetry.
+   - Click the **Show Debug Info** button to view real-time memory metrics, D-Bus session descriptors, and injection telemetry.
 
 ---
 
@@ -135,4 +137,4 @@ To reset or revoke the desktop portal authorization:
 
 ## Contributing
 
-Contributions are welcome. Please refer to [CONTRIBUTING.md](file:///home/louis/Documents/Projets_Github/Perso/Autoclicker/CONTRIBUTING.md) for development guidelines, coding standards, and the pull request workflow.
+Contributions are welcome. Please refer to [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines, coding standards, and the pull request workflow.
